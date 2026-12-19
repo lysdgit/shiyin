@@ -94,7 +94,7 @@ fun CoverViewerOverlay(url: String, onDismiss: () -> Unit) {
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(12.dp)
-                    .size(40.dp)
+                    .size(48.dp)
                     .background(Color.Black.copy(alpha = 0.55f), CircleShape),
             ) {
                 Icon(
@@ -110,7 +110,7 @@ fun CoverViewerOverlay(url: String, onDismiss: () -> Unit) {
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(16.dp)
-                    .size(44.dp)
+                    .size(48.dp)
                     .background(Color.Black.copy(alpha = 0.55f), CircleShape),
             ) {
                 if (saving) {

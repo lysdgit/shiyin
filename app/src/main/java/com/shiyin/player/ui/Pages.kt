@@ -160,7 +160,7 @@ fun PlaylistsTab(nav: NavHostController) {
                         onClick = { deleting = g },
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .size(30.dp),
+                            .size(48.dp),
                     ) {
                         Icon(
                             painterResource(R.drawable.ic_trash),
@@ -236,7 +236,7 @@ fun GalbumPage(nav: NavHostController, id: String) {
     ) { uri ->
         if (uri == null || g == null) return@rememberLauncherForActivityResult
         // 导出前自动补齐缺失的发布时间(每首一个 view 请求,并发 3)
-        val need = g.tracks.filter { it.pubdate <= 0L && it.hasRef() }
+        val need = g.tracks.filter { it.pubdate <= 0L && !it.isJiehui && it.hasRef() }
         scope.launch(Dispatchers.IO) {
             runCatching {
                 if (need.isNotEmpty()) {

@@ -12,6 +12,8 @@ data class PageRef(val p: Int, val part: String, val duration: Int = 0, val cid:
  */
 @Serializable
 data class Track(
+    val source: String = "bilibili", // bilibili / jiehui(旧 JSON 无此字段,默认 B站)
+    val songId: Long? = null, // 解灰(网易云)歌曲 id,仅 source=jiehui 时有值
     val bvid: String? = null,
     val aid: Long? = null,
     val p: Int = 1,
@@ -25,15 +27,18 @@ data class Track(
     val play: Long = 0,
     val pubdate: Long = 0,
 ) {
-    /** 队列/歌单去重键,同网页版 bvid+":p"+p */
+    val isJiehui: Boolean
+        get() = source == "jiehui"
+
+    /** 队列/歌单去重键:B站同网页版 bvid+":p"+p;解灰用歌曲 id */
     val key: String
-        get() = (bvid ?: "av${aid ?: 0}") + ":p" + p
+        get() = if (isJiehui) "jiehui:${songId ?: 0}" else (bvid ?: "av${aid ?: 0}") + ":p" + p
 
     /** 带完整分P表的多P条目(整视频) */
     val isMultiP: Boolean
-        get() = pagesCount > 1 && pages != null
+        get() = !isJiehui && pagesCount > 1 && pages != null
 
-    fun hasRef(): Boolean = bvid != null || aid != null
+    fun hasRef(): Boolean = if (isJiehui) songId != null else bvid != null || aid != null
 }
 
 /** 歌单 */
@@ -50,7 +55,8 @@ data class Galbum(
 /** 设置(对应网页版 settings_v1,buvid 一并持久化减少请求) */
 @Serializable
 data class Settings(
-    var quality: String = "high", // low / standard / high
+    var source: String = "bilibili", // 搜索音源:bilibili / jiehui(解灰网站)
+    var quality: String = "high", // low / standard / high / lossless(解灰对应 128K / 192K / 320K / 无损;B站无损取最高码率)
     var speed: Float = 1f,
     var theme: String = "dark", // dark / light
     var glassAlpha: Float = 0.65f,  // 玻璃面不透明度(默认 0.65;设置页可调 0~100)

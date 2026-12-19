@@ -712,6 +712,7 @@ object BiliApi {
      * 多P条目顺便带上分P表。失败时原样返回。
      */
     suspend fun ensureMeta(track: Track): Track {
+        if (track.isJiehui) return track // 解灰曲目不走 B站补全
         if (track.cid != null && track.pages != null) return track
         if (!track.hasRef()) return track
         return try {

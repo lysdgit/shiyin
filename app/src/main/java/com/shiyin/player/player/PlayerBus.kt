@@ -16,6 +16,7 @@ import com.shiyin.player.data.HistoryEntry
 import com.shiyin.player.data.PageRef
 import com.shiyin.player.data.PlayHistory
 import com.shiyin.player.data.Track
+import com.shiyin.player.jiehui.JiehuiApi
 import com.shiyin.player.util.IPLocation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -111,6 +112,8 @@ object PlayerBus {
                     playedAt = ts,
                     title = track?.title ?: item.mediaMetadata.title?.toString() ?: "",
                     author = track?.author ?: item.mediaMetadata.artist?.toString() ?: "",
+                    source = track?.source ?: "bilibili",
+                    songId = track?.songId,
                     bvid = track?.bvid,
                     aid = track?.aid,
                     p = track?.p ?: 1,
@@ -133,7 +136,10 @@ object PlayerBus {
 
     fun mediaItemFor(track: Track): MediaItem {
         val q = AppStore.settings.value.quality
+        // 占位 URI 带来源:PlaybackService 按 source 分流解析(B站 playurl / 解灰 meting)
         val uri = Uri.parse("shiyin://track").buildUpon()
+            .appendQueryParameter("source", track.source)
+            .appendQueryParameter("songId", (track.songId ?: 0L).toString())
             .appendQueryParameter("bvid", track.bvid ?: "")
             .appendQueryParameter("cid", (track.cid ?: 0L).toString())
             .appendQueryParameter("q", q)
@@ -172,9 +178,13 @@ object PlayerBus {
         applyRepeatMode()
     }
 
+    /** 播放前补元信息,按曲目来源分流(混合队列/歌单共用) */
+    suspend fun ensureMeta(track: Track): Track =
+        if (track.isJiehui) JiehuiApi.ensureCover(track) else BiliApi.ensureMeta(track)
+
     private suspend fun ensureAll(tracks: List<Track>): List<Track> = coroutineScope {
         val sem = Semaphore(3)
-        tracks.map { t -> async { sem.withPermit { BiliApi.ensureMeta(t) } } }.awaitAll()
+        tracks.map { t -> async { sem.withPermit { ensureMeta(t) } } }.awaitAll()
     }
 
     private fun insertList(list: List<Track>, at: Int, items: List<Track>): List<Track> {
@@ -192,7 +202,7 @@ object PlayerBus {
             return
         }
         scope.launch {
-            val t = BiliApi.ensureMeta(track)
+            val t = ensureMeta(track)
             val q = AppStore.queue.value
             val existing = q.tracks.indexOfFirst { it.key == t.key }
             if (existing >= 0) {

@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,12 +34,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -59,6 +63,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -500,11 +505,15 @@ private fun TabItem(
     val idleColor = MaterialTheme.colorScheme.onSurfaceVariant
     Column(
         modifier
+            .fillMaxHeight()
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(RoundedCornerShape(16.dp))
-            .clickable(
+            // selectable 提供 selected 语义(读屏可辨认当前 Tab)+ 按压水波纹反馈
+            .selectable(
+                selected = selected,
+                role = Role.Tab,
                 interactionSource = remember { MutableInteractionSource() },
-                indication = null,
+                indication = ripple(),
             ) { onTab(index) },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -532,8 +541,16 @@ fun Cover(url: String?, size: Dp, radius: Int = 6) {
         Modifier
             .size(size)
             .clip(RoundedCornerShape(radius.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center,
     ) {
+        // 占位图标垫在封面下层:封面为空/加载失败时露出,不再是空白灰块;加载成功后被封面盖住
+        Icon(
+            painterResource(R.drawable.ic_note),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier.size(size * 0.45f),
+        )
         AsyncImage(
             model = url,
             contentDescription = null,
@@ -571,7 +588,26 @@ fun TrackRow(
             ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Cover(track.cover, 52.dp)
+        Box {
+            Cover(track.cover, 52.dp)
+            if (active) {
+                // 当前播放指示:封面右下角红色播放角标(不只靠标题变红区分)
+                Box(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .size(18.dp)
+                        .background(MaterialTheme.colorScheme.primary, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_play),
+                        contentDescription = "当前播放",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(11.dp),
+                    )
+                }
+            }
+        }
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -585,6 +621,7 @@ fun TrackRow(
             Text(
                 buildString {
                     append(track.author)
+                    if (track.isJiehui) append(" · 解灰")
                     if (track.duration > 0) append(" · ${BiliApi.formatDuration(track.duration)}")
                     if (track.play > 0) append(" · ${BiliApi.formatCount(track.play)}次播放")
                 },

@@ -15,6 +15,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.shiyin.player.bili.BiliApi
+import com.shiyin.player.jiehui.JiehuiApi
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.ConcurrentHashMap
 
@@ -31,26 +32,42 @@ class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private lateinit var player: ExoPlayer
 
-    /** 403 后需要强制重新解析的 key(bvid|cid|q) */
+    /** 403 后需要强制重新解析的 key(source|id|cid|q) */
     private val staleKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private var resolveRetries = 0
     private var failStreak = 0
 
     private fun staleKeyOf(uri: Uri): String? {
+        val source = uri.getQueryParameter("source") ?: "bilibili"
         val bvid = uri.getQueryParameter("bvid") ?: return null
         val cid = uri.getQueryParameter("cid") ?: return null
         val q = uri.getQueryParameter("q") ?: return null
-        return "$bvid|$cid|$q"
+        val songId = uri.getQueryParameter("songId") ?: "0"
+        return "$source|$bvid|$songId|$cid|$q"
     }
 
     private val resolver = object : ResolvingDataSource.Resolver {
         override fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
             val uri = dataSpec.uri
             if (uri.scheme != "shiyin") return dataSpec
-            val bvid = uri.getQueryParameter("bvid") ?: ""
-            val cid = uri.getQueryParameter("cid")?.toLongOrNull() ?: 0L
             val q = uri.getQueryParameter("q") ?: "high"
             val stale = staleKeyOf(uri)?.let { staleKeys.remove(it) } ?: false
+            if (uri.getQueryParameter("source") == "jiehui") {
+                // 解灰:meting 取链 302 到音频流(stream=1 站内代理),OkHttp 跟随重定向;
+                // 无可用音源时服务端回 404,走现有失败重试/跳曲逻辑(stale 时 retry=1 重新探测)
+                val songId = uri.getQueryParameter("songId")?.toLongOrNull() ?: 0L
+                return dataSpec.buildUpon()
+                    .setUri(Uri.parse(JiehuiApi.streamUrl(songId, q, retry = stale)))
+                    .setHttpRequestHeaders(
+                        mapOf(
+                            "User-Agent" to BiliApi.UA,
+                            "Accept" to "*/*",
+                        )
+                    )
+                    .build()
+            }
+            val bvid = uri.getQueryParameter("bvid") ?: ""
+            val cid = uri.getQueryParameter("cid")?.toLongOrNull() ?: 0L
             val src = runBlocking {
                 BiliApi.resolveAudio(bvid, cid, q, force = stale)
             }

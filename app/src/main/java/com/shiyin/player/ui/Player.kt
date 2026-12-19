@@ -36,6 +36,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -79,9 +80,10 @@ fun MiniBar(onOpenPlayer: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
-                indication = null,
+                indication = ripple(),
                 onClick = onOpenPlayer,
             )
             .padding(horizontal = 12.dp, vertical = 4.dp),
@@ -179,7 +181,7 @@ fun FullPlayer(nav: NavHostController) {
                 IconButton(
                     onClick = { nav.popBackStack() },
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .background(
                             Color.White.copy(alpha = if (dark) 0.12f else 0.6f),
                             CircleShape,
@@ -348,6 +350,7 @@ fun FullPlayer(nav: NavHostController) {
                             when (AppStore.settings.value.quality) {
                                 "low" -> "流畅"
                                 "standard" -> "标准"
+                                "lossless" -> "无损"
                                 else -> "高音质"
                             },
                             color = MaterialTheme.colorScheme.onSurface,
@@ -379,16 +382,18 @@ fun FullPlayer(nav: NavHostController) {
         "sleep" -> SleepDialog(onDismiss = { dialog = null })
         "quality" -> OptionDialog(
             title = "音质",
-            options = listOf("流畅" to 0f, "标准" to 1f, "高音质" to 2f),
+            options = listOf("流畅" to 0f, "标准" to 1f, "高音质" to 2f, "无损" to 3f),
             currentLabel = when (AppStore.settings.value.quality) {
                 "low" -> "流畅"
                 "standard" -> "标准"
+                "lossless" -> "无损"
                 else -> "高音质"
             },
             onSelect = { value ->
                 val q2 = when (value) {
                     0f -> "low"
                     1f -> "standard"
+                    3f -> "lossless"
                     else -> "high"
                 }
                 PlayerBus.setQuality(q2)
@@ -611,7 +616,7 @@ fun AddToSheet(track: Track) {
                     enabled = newName.isNotBlank(),
                     onClick = {
                         scope.launch {
-                            val t = BiliApi.ensureMeta(track)
+                            val t = PlayerBus.ensureMeta(track)
                             val g = com.shiyin.player.data.Galbum(
                                 id = "c" + System.currentTimeMillis(),
                                 title = newName.trim(),
@@ -636,7 +641,7 @@ fun AddToSheet(track: Track) {
                             .fillMaxWidth()
                             .clickable(enabled = !joined) {
                                 scope.launch {
-                                    val t = BiliApi.ensureMeta(track)
+                                    val t = PlayerBus.ensureMeta(track)
                                     val ok = AppStore.addTrackTo(g, t)
                                     android.widget.Toast.makeText(
                                         ctx,
