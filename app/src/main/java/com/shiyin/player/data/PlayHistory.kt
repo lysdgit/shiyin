@@ -61,11 +61,15 @@ object PlayHistory {
         save()
     }
 
-    /** 异步定位完成后,按时间戳回填某条记录的地点(不影响其他条目) */
+    /** 异步定位完成后,按时间戳回填某条记录的地点(不影响其他条目);
+     *  已有地点不被空值覆盖,新值为空时保留旧值 */
     fun updateLocation(playedAt: Long, province: String?, city: String?) {
         entries.value = entries.value.map {
             if (it.playedAt == playedAt) {
-                it.copy(province = province, city = city)
+                it.copy(
+                    province = province?.takeIf { p -> p.isNotBlank() } ?: it.province,
+                    city = city?.takeIf { c -> c.isNotBlank() } ?: it.city,
+                )
             } else it
         }
         save()
