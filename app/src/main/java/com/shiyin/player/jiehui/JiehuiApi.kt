@@ -382,6 +382,12 @@ object JiehuiApi {
         return tracks.sortedByDescending { score(it) }
     }
 
+    /** 已按歌曲 id 核对过的正确封面(songId -> detail 封面),播放校验命中不再请求 */
+    private val verifiedCovers = mutableMapOf<Long, String>()
+
+    /** 封面校验失败冷却(songId -> 失败时间戳),10 分钟内不重复请求 */
+    private val coverVerifyFailedAt = mutableMapOf<Long, Long>()
+
     /**
      * 批量补封面。根源:搜索接口 album 只有 picId 没有 picUrl,封面全靠 detail 补;
      * 而 detail 批量请求会丢歌(返回 songs 少于请求 ids),旧逻辑只发一次批量、
@@ -454,7 +460,9 @@ object JiehuiApi {
                     referer = "https://music.163.com/",
                 )
             }.getOrNull() ?: continue
-            out += parseDetailCovers(res)
+            val got = parseDetailCovers(res)
+            verifiedCovers += got
+            out += got
         }
         return out
     }
@@ -467,20 +475,33 @@ object JiehuiApi {
             val res = runCatching {
                 getJson("$BASE/song/detail?ids=${chunk.joinToString(",")}")
             }.getOrNull() ?: continue
-            out += parseDetailCovers(res)
+            val got = parseDetailCovers(res)
+            verifiedCovers += got
+            out += got
         }
         return out
     }
 
-    /** detail 响应解析:songs[].album/al.picUrl(兼容两套字段名,空串不算) */
-    private fun parseDetailCovers(res: JsonElement): Map<Long, String> =
-        res.a("songs")?.items().orEmpty().mapNotNull { s ->
-            val id = s.l("id") ?: return@mapNotNull null
-            val album = s.o("album") ?: s.o("al")
-            val pic = album?.s("picUrl").https() ?: album?.s("blurPicUrl").https()
-                ?: return@mapNotNull null
-            id to pic
-        }.toMap()
+    /**
+     * detail 响应解析:songs[].album/al.picUrl(兼容两套字段名,空串不算)。
+     * 严格按返回歌曲自身 id 建映射(批量丢歌/乱序也不会按下标错配封面),
+     * 同 id 重复时以第一条为准。
+     */
+    private fun parseDetailCovers(res: JsonElement): Map<Long, String> {
+        val out = mutableMapOf<Long, String>()
+        for (song in res.a("songs")?.items().orEmpty()) {
+            val id = song.l("id") ?: continue
+            if (id in out) continue
+            val album = song.o("album") ?: song.o("al")
+            val pic = album?.s("picUrl").https() ?: album?.s("blurPicUrl").https() ?: continue
+            out[id] = pic
+        }
+        return out
+    }
+
+    /** 封面地址比对基准:统一 https 并去掉尺寸参数(?param=...),只比图片本身 */
+    private fun coverBase(url: String?): String =
+        url.https()?.substringBefore('?')?.trim().orEmpty()
 
     /** 专辑封面兜底:网易云官方 /api/album/<id> 优先,解灰站 /album 备选;失败返回 null */
     private suspend fun albumCover(albumId: Long): String? {
@@ -511,14 +532,38 @@ object JiehuiApi {
      * 播放/入歌单前补封面(对应 BiliApi.ensureMeta 的解灰版),失败原样返回。
      * 已存歌单里 cover 为空的旧曲目也走这里懒补齐,不改存量数据格式。
      */
-    suspend fun ensureCover(track: Track): Track {
+    suspend fun ensureCover(track: Track, verify: Boolean = true): Track {
         if (!track.isJiehui) return track
         // 已存的 http 明文封面先升级 https,否则 Coil 被 cleartext 拦一直不显示
         val upgraded = track.cover.https()
-        if (!upgraded.isNullOrBlank()) {
-            return if (upgraded == track.cover) track else track.copy(cover = upgraded)
+        val base = if (upgraded == track.cover) track else track.copy(cover = upgraded)
+        val songId = track.songId ?: return base
+        if (!verify) {
+            // 批量入队只补缺失,不逐首校验(播放到该曲时再校验,避免大歌单请求打爆)
+            return if (!base.cover.isNullOrBlank()) base
+            else fillCovers(listOf(base)).firstOrNull() ?: base
         }
-        return fillCovers(listOf(track)).firstOrNull() ?: track
+        // 播放时再核对一次:已有封面可能是歌单导入/专辑图兜底的错图,
+        // 按 songId 查 detail,以 detail 封面为准。核对结果缓存,同曲不重复请求;
+        // 查不到时保留现有封面,10 分钟冷却后再试。
+        verifiedCovers[songId]?.let { correct ->
+            return if (coverBase(base.cover) == coverBase(correct)) base
+            else base.copy(cover = correct)
+        }
+        val failedAt = coverVerifyFailedAt[songId] ?: 0L
+        if (System.currentTimeMillis() - failedAt < 10 * 60 * 1000L) {
+            return if (!base.cover.isNullOrBlank()) base
+            else fillCovers(listOf(base)).firstOrNull() ?: base
+        }
+        val correct = neteaseDetailCovers(listOf(songId))[songId]
+            ?: jiehuiDetailCovers(listOf(songId))[songId]
+        if (correct.isNullOrBlank()) {
+            coverVerifyFailedAt[songId] = System.currentTimeMillis()
+            return if (!base.cover.isNullOrBlank()) base
+            else fillCovers(listOf(base)).firstOrNull() ?: base
+        }
+        return if (coverBase(base.cover) == coverBase(correct)) base
+        else base.copy(cover = correct)
     }
 
     /* ---------------- 歌词 ---------------- */

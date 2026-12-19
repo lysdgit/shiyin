@@ -51,6 +51,7 @@ object PlayerBus {
     /** 睡眠定时(到期时间戳,null = 未开启) */
     val sleepUntil = mutableStateOf<Long?>(null)
     private var sleepJob: Job? = null
+    private var coverVerifyJob: Job? = null
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -94,12 +95,50 @@ object PlayerBus {
                     else -> false
                 }
                 if (shouldLog && mediaItem != null) logPlayHistory(mediaItem)
+                if (mediaItem != null) verifyCurrentCover(mediaItem)
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 this@PlayerBus.isPlaying.value = isPlaying
             }
         })
+    }
+
+    /**
+     * 播放到解灰曲目时核对封面是否正确(detail 为准),错图/兜底图回写队列与歌单。
+     * 切歌取消上一首的校验;晚返回时按曲目 key 重新定位,绝不写到下一首。
+     */
+    private fun verifyCurrentCover(item: MediaItem) {
+        coverVerifyJob?.cancel()
+        val track = AppStore.queue.value.tracks.firstOrNull { it.key == item.mediaId } ?: return
+        if (!track.isJiehui || track.songId == null) return
+        coverVerifyJob = scope.launch {
+            val checked = runCatching { JiehuiApi.ensureCover(track) }.getOrNull() ?: return@launch
+            if (checked.cover.isNullOrBlank() || checked.cover == track.cover) return@launch
+            // 回写队列:按 key 定位(位置可能已变),只改这一首
+            val q = AppStore.queue.value
+            if (q.tracks.any { it.key == track.key && it.cover != checked.cover }) {
+                syncStore(
+                    q.tracks.map { if (it.key == track.key) it.copy(cover = checked.cover) else it },
+                    q.index,
+                )
+            }
+            // 回写歌单里同曲目的封面,下次打开就是对的
+            var galbumsChanged = false
+            for (g in AppStore.galbums.value) {
+                for (i in g.tracks.indices) {
+                    val t = g.tracks[i]
+                    if (t.key == track.key && t.cover != checked.cover) {
+                        g.tracks[i] = t.copy(cover = checked.cover)
+                        galbumsChanged = true
+                    }
+                }
+            }
+            if (galbumsChanged) {
+                AppStore.galbums.value = AppStore.galbums.value.toList()
+                AppStore.saveGalbums()
+            }
+        }
     }
 
     /** 写一条听歌记录:先落盘(用户立即可见),IP 归属地异步查询后回填地点 */
@@ -179,12 +218,13 @@ object PlayerBus {
     }
 
     /** 播放前补元信息,按曲目来源分流(混合队列/歌单共用) */
-    suspend fun ensureMeta(track: Track): Track =
-        if (track.isJiehui) JiehuiApi.ensureCover(track) else BiliApi.ensureMeta(track)
+    suspend fun ensureMeta(track: Track, verify: Boolean = true): Track =
+        if (track.isJiehui) JiehuiApi.ensureCover(track, verify) else BiliApi.ensureMeta(track)
 
+    /** 批量入队只补缺失封面不逐首校验,播放到该曲时由 verifyCurrentCover 核对 */
     private suspend fun ensureAll(tracks: List<Track>): List<Track> = coroutineScope {
         val sem = Semaphore(3)
-        tracks.map { t -> async { sem.withPermit { ensureMeta(t) } } }.awaitAll()
+        tracks.map { t -> async { sem.withPermit { ensureMeta(t, verify = false) } } }.awaitAll()
     }
 
     private fun insertList(list: List<Track>, at: Int, items: List<Track>): List<Track> {
@@ -206,8 +246,8 @@ object PlayerBus {
             val q = AppStore.queue.value
             val existing = q.tracks.indexOfFirst { it.key == t.key }
             if (existing >= 0) {
-                // 队列里旧条目没封面、刚补到了:回写队列,播放页大封面随之更新
-                if (q.tracks[existing].cover.isNullOrBlank() && !t.cover.isNullOrBlank()) {
+                // 队列里旧条目封面缺失/是错图、刚核对修正:回写队列,播放页大封面随之更新
+                if (!t.cover.isNullOrBlank() && q.tracks[existing].cover != t.cover) {
                     syncStore(q.tracks.mapIndexed { i, old -> if (i == existing) t else old }, q.index)
                 }
                 c.seekTo(existing, 0)
