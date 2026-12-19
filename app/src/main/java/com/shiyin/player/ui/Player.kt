@@ -82,15 +82,7 @@ import com.shiyin.player.data.Track
 import com.shiyin.player.player.LyricsStore
 import com.shiyin.player.player.PlayerBus
 import com.shiyin.player.util.Downloader
-import android.os.Build
 import android.widget.Toast
-import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
-import com.kyant.backdrop.drawBackdrop
-import com.kyant.backdrop.effects.blur
-import com.kyant.backdrop.effects.lens
-import com.kyant.backdrop.effects.vibrancy
 import androidx.compose.material3.LinearProgressIndicator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -150,41 +142,14 @@ fun MiniBar(onOpenPlayer: () -> Unit) {
 /* ================= 全屏播放页 ================= */
 
 /**
- * 顶栏圆形液态玻璃按钮(收起/下载):与底栏 GlassBottomBar 同一套配方——
- * drawBackdrop 采样身后内容,vibrancy + blur(设置页模糊强度)+ lens 折射(Android 13+),
- * 玻璃面不透明度跟随设置页 glassAlpha,不写死、不加半透明兜底色块。
- * Android 11 及以下无 backdrop 模糊,只留描边圆环、底色透明。
+ * 顶栏圆形按钮(收起/下载):低调样式——透明背景 + 一圈细描边,
+ * 不做玻璃/折射等花哨效果,图标清晰可点即可。
  */
-private fun Modifier.glassCircle(
-    backdrop: Backdrop,
-    dark: Boolean,
-    glassAlpha: Float,
-    glassBlur: Float,
-): Modifier {
-    val bordered = border(
-        1.dp,
-        Color.White.copy(alpha = if (dark) 0.25f else 0.85f),
-        CircleShape,
-    )
-    if (Build.VERSION.SDK_INT < 31) return bordered
-    return drawBackdrop(
-        backdrop = backdrop,
-        shape = { CircleShape },
-        effects = {
-            vibrancy()
-            blur(glassBlur.dp.toPx())
-            if (Build.VERSION.SDK_INT >= 33) lens(6f.dp.toPx(), 10f.dp.toPx())
-        },
-        onDrawSurface = {
-            if (dark) drawRect(Color(0xFF181818).copy(alpha = glassAlpha))
-            else drawRect(Color(0xFFFBFBFB).copy(alpha = glassAlpha))
-        },
-    ).border(
-        1.dp,
-        Color.White.copy(alpha = if (dark) 0.25f else 0.85f),
-        CircleShape,
-    )
-}
+private fun Modifier.plainCircle(dark: Boolean): Modifier = border(
+    1.dp,
+    if (dark) Color.White.copy(alpha = 0.20f) else Color.Black.copy(alpha = 0.12f),
+    CircleShape,
+)
 
 @Composable
 fun FullPlayer(nav: NavHostController) {
@@ -192,9 +157,6 @@ fun FullPlayer(nav: NavHostController) {
     val track = q.tracks.getOrNull(q.index)
     val playing = PlayerBus.isPlaying.value
     val dark = isDarkTheme()
-    // 顶栏玻璃按钮跟随设置页的玻璃不透明度/模糊强度(与底栏同一套参数,不写死)
-    val glassAlpha = AppStore.settings.value.glassAlpha
-    val glassBlur = AppStore.settings.value.glassBlur
     val speedLabel = AppStore.settings.value.speed.let { s ->
         if (s % 1f == 0f) "${s.toInt()}x" else "${s}x"
     }
@@ -255,13 +217,9 @@ fun FullPlayer(nav: NavHostController) {
                 )
             },
     ) {
-        // 播放页内容作玻璃采样层;顶栏按钮在采样层外用 drawBackdrop 采样它,
-        // 与底栏液态玻璃同一套做法(按钮不能在采样层内,会采样到自己)
-        val backdrop = rememberLayerBackdrop()
         Column(
             Modifier
                 .fillMaxSize()
-                .layerBackdrop(backdrop)
                 .navigationBarsPadding()
                 .padding(start = 24.dp, end = 24.dp, top = 56.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -448,7 +406,7 @@ fun FullPlayer(nav: NavHostController) {
                 onClick = { nav.popBackStack() },
                 modifier = Modifier
                     .size(48.dp)
-                    .glassCircle(backdrop, dark, glassAlpha, glassBlur),
+                    .plainCircle(dark),
             ) {
                 Icon(
                     painterResource(R.drawable.ic_back),
@@ -465,7 +423,7 @@ fun FullPlayer(nav: NavHostController) {
                 Text("定时 ${remainMin + 1} 分钟", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.width(10.dp))
             }
-            // 下载按钮:右上角液态玻璃圆形图标(与左上角收起按钮同款,采样播放页背景),
+            // 下载按钮:右上角圆形图标,透明底细描边(与左上角收起按钮同款),
             // 先探大小弹窗确认,再下载到 Download
             IconButton(
                 enabled = track != null && !downloadPreparing && downloadProgress == null,
@@ -486,7 +444,7 @@ fun FullPlayer(nav: NavHostController) {
                 },
                 modifier = Modifier
                     .size(48.dp)
-                    .glassCircle(backdrop, dark, glassAlpha, glassBlur),
+                    .plainCircle(dark),
             ) {
                 val progress = downloadProgress
                 if (downloadPreparing || progress != null) {
