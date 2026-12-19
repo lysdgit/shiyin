@@ -135,8 +135,9 @@ object Downloader {
         }
         val (size, mime) = probe(url, headers)
         val ext = extensionOf(url, mime, fallbackExt)
+        // 文件名与播放时名称一致:歌手 - 歌名
         val base = if (track.author.isBlank()) sanitize(track.title)
-        else "${sanitize(track.title)}-${sanitize(track.author)}"
+        else "${sanitize(track.author)} - ${sanitize(track.title)}"
         DownloadInfo(url, headers, size, mimeOf(ext), ext, "$base.$ext", track.title)
     }
 

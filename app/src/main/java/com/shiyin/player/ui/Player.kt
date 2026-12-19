@@ -78,16 +78,14 @@ import coil3.toBitmap
 import com.shiyin.player.R
 import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.data.AppStore
-import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.Track
-import com.shiyin.player.jiehui.JiehuiApi
+import com.shiyin.player.player.LyricsStore
 import com.shiyin.player.player.PlayerBus
 import com.shiyin.player.util.Downloader
 import android.widget.Toast
 import androidx.compose.material3.LinearProgressIndicator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -166,37 +164,14 @@ fun FullPlayer(nav: NavHostController) {
     var downloadInfo by remember { mutableStateOf<Downloader.DownloadInfo?>(null) }
     var downloadPreparing by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableStateOf<Pair<Long, Long?>?>(null) }
-    // 歌词:B站走 CC 字幕,解灰走 /lyric;开关持久化在设置里
-    var showLyrics by remember { mutableStateOf(AppStore.settings.value.showLyrics) }
-    // 歌词状态带曲目 key:切歌瞬间旧歌词立即失效(不残留上一首),
-    // 旧请求晚返回也只会写到旧 key 上,不会串台到新歌
-    var lyricsState by remember { mutableStateOf<Pair<String?, List<LyricLine>>>(null to emptyList()) }
-    var lyricsLoadingKey by remember { mutableStateOf<String?>(null) }
-    val lyrics = if (lyricsState.first == track?.key) lyricsState.second else emptyList()
-    val lyricsLoading = lyricsLoadingKey != null && lyricsLoadingKey == track?.key
+    // 歌词/字幕统一状态(LyricsStore):与全屏歌词页共用同一份,
+    // 解灰走解灰站歌词、B站走 CC 字幕,切歌不残留、不串台
+    val lyricsKey = LyricsStore.keyOf(track)
+    val lyricsState = LyricsStore.state.value
+    val lyrics = if (lyricsState.key == lyricsKey) lyricsState.lines else emptyList()
+    val lyricsLoading = lyricsState.key == lyricsKey && lyricsState.loading
 
-    LaunchedEffect(track?.key, showLyrics) {
-        val t = track
-        val key = t?.key
-        lyricsState = key to emptyList()
-        if (showLyrics && t != null) {
-            lyricsLoadingKey = key
-            try {
-                val lines =
-                    if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
-                    else BiliApi.getSubtitles(t)
-                if (isActive) lyricsState = key to lines
-            } catch (e: CancellationException) {
-                throw e // 取消不能被吞,否则旧请求结果会覆盖新歌歌词
-            } catch (_: Exception) {
-                if (isActive) lyricsState = key to emptyList()
-            } finally {
-                if (isActive && lyricsLoadingKey == key) lyricsLoadingKey = null
-            }
-        } else {
-            lyricsLoadingKey = null
-        }
-    }
+    LaunchedEffect(lyricsKey) { LyricsStore.ensure(track) }
 
     // 当前歌词行:最后一行 fromMs <= 播放位置
     val currentLyric = if (lyrics.isEmpty()) -1 else {
@@ -273,6 +248,60 @@ fun FullPlayer(nav: NavHostController) {
                 PlayerBus.sleepUntil.value?.let { until ->
                     val remainMin = ((until - System.currentTimeMillis()).coerceAtLeast(0)) / 60000
                     Text("定时 ${remainMin + 1} 分钟", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(10.dp))
+                }
+                // 下载按钮:右上角圆形玻璃图标(与左上角收起按钮同款),
+                // 先探大小弹窗确认,再下载到 Download
+                IconButton(
+                    enabled = track != null && !downloadPreparing && downloadProgress == null,
+                    onClick = {
+                        val t = track ?: return@IconButton
+                        downloadPreparing = true
+                        scope.launch {
+                            try {
+                                downloadInfo = Downloader.prepare(t, AppStore.settings.value.quality)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Toast.makeText(ctx, e.message ?: "获取下载信息失败", Toast.LENGTH_LONG).show()
+                            } finally {
+                                downloadPreparing = false
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .background(
+                            Color.White.copy(alpha = if (dark) 0.12f else 0.6f),
+                            CircleShape,
+                        )
+                        .border(
+                            1.dp,
+                            Color.White.copy(alpha = if (dark) 0.25f else 0.85f),
+                            CircleShape,
+                        ),
+                ) {
+                    val progress = downloadProgress
+                    if (downloadPreparing || progress != null) {
+                        Text(
+                            when {
+                                downloadPreparing -> "…"
+                                progress!!.second != null && progress.second!! > 0 ->
+                                    "${progress.first * 100 / progress.second!!}%"
+                                else -> "…"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (dark) Color.White else MaterialTheme.colorScheme.onSurface,
+                        )
+                    } else {
+                        Icon(
+                            painterResource(R.drawable.ic_download),
+                            contentDescription = "下载",
+                            tint = if (dark) Color.White else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
                 }
             }
             Spacer(Modifier.weight(1f))
@@ -316,33 +345,31 @@ fun FullPlayer(nav: NavHostController) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (showLyrics) {
-                Spacer(Modifier.height(8.dp))
-                // 一行当前歌词预览,点开进全屏歌词页(Apple Music/Spotify 式)
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { nav.navigate("lyrics") }
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        when {
-                            lyricsLoading -> "歌词加载中…"
-                            lyrics.isEmpty() -> "无字幕"
-                            currentLyric >= 0 -> lyrics[currentLyric].text
-                            else -> lyrics.first().text
-                        },
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            Spacer(Modifier.height(8.dp))
+            // 一行当前歌词预览常驻显示,点它进全屏歌词页(不再单独设歌词按钮)
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { nav.navigate("lyrics") }
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    when {
+                        lyricsLoading -> "歌词加载中…"
+                        lyrics.isEmpty() -> "无字幕"
+                        currentLyric >= 0 -> lyrics[currentLyric].text
+                        else -> lyrics.first().text
+                    },
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             Spacer(Modifier.height(12.dp))
             // 进度
@@ -441,60 +468,6 @@ fun FullPlayer(nav: NavHostController) {
                         Text(speedLabel, color = MaterialTheme.colorScheme.onSurface)
                     }
                     TextButton(onClick = { dialog = "sleep" }) { Text("定时", color = MaterialTheme.colorScheme.onSurface) }
-                    TextButton(onClick = { dialog = "quality" }) {
-                        Text(
-                            when (AppStore.settings.value.quality) {
-                                "low" -> "流畅"
-                                "standard" -> "标准"
-                                "lossless" -> "无损"
-                                else -> "高音质"
-                            },
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                    TextButton(
-                        enabled = track != null && !downloadPreparing && downloadProgress == null,
-                        onClick = {
-                            val t = track ?: return@TextButton
-                            downloadPreparing = true
-                            scope.launch {
-                                try {
-                                    downloadInfo = Downloader.prepare(t, AppStore.settings.value.quality)
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    Toast.makeText(ctx, e.message ?: "获取下载信息失败", Toast.LENGTH_LONG).show()
-                                } finally {
-                                    downloadPreparing = false
-                                }
-                            }
-                        },
-                    ) {
-                        Text(
-                            when {
-                                downloadPreparing -> "获取中…"
-                                downloadProgress != null -> {
-                                    val (done, total) = downloadProgress!!
-                                    if (total != null && total > 0) "下载中 ${(done * 100 / total)}%"
-                                    else "下载中…"
-                                }
-                                else -> "下载"
-                            },
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                    TextButton(onClick = {
-                        showLyrics = true
-                        AppStore.settings.value = AppStore.settings.value.copy(showLyrics = true)
-                        AppStore.saveSettings()
-                        nav.navigate("lyrics")
-                    }) {
-                        Text(
-                            "歌词",
-                            color = if (showLyrics) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
                     TextButton(onClick = { PlayerBus.showQueue.value = true }) {
                         Text("列表", color = MaterialTheme.colorScheme.onSurface)
                     }
@@ -584,26 +557,6 @@ fun FullPlayer(nav: NavHostController) {
             onDismiss = { dialog = null },
         )
         "sleep" -> SleepDialog(onDismiss = { dialog = null })
-        "quality" -> OptionDialog(
-            title = "音质",
-            options = listOf("流畅" to 0f, "标准" to 1f, "高音质" to 2f, "无损" to 3f),
-            currentLabel = when (AppStore.settings.value.quality) {
-                "low" -> "流畅"
-                "standard" -> "标准"
-                "lossless" -> "无损"
-                else -> "高音质"
-            },
-            onSelect = { value ->
-                val q2 = when (value) {
-                    0f -> "low"
-                    1f -> "standard"
-                    3f -> "lossless"
-                    else -> "high"
-                }
-                PlayerBus.setQuality(q2)
-            },
-            onDismiss = { dialog = null },
-        )
     }
 }
 
@@ -670,38 +623,19 @@ fun FullLyrics(nav: NavHostController) {
     var duration by remember { mutableStateOf(0L) }
     var dragging by remember { mutableStateOf(false) }
     var dragPos by remember { mutableFloatStateOf(0f) }
-    // 同播放页:歌词状态带曲目 key,切歌不残留、旧请求不串台
-    var lyricsState by remember { mutableStateOf<Pair<String?, List<LyricLine>>>(null to emptyList()) }
-    var lyricsLoadingKey by remember { mutableStateOf<String?>(null) }
-    val lyrics = if (lyricsState.first == track?.key) lyricsState.second else emptyList()
-    val lyricsLoading = lyricsLoadingKey != null && lyricsLoadingKey == track?.key
+    // 与播放页预览行共用同一份统一歌词状态(LyricsStore),两边永远一致
+    val lyricsKey = LyricsStore.keyOf(track)
+    val lyricsState = LyricsStore.state.value
+    val lyrics = if (lyricsState.key == lyricsKey) lyricsState.lines else emptyList()
+    val lyricsLoading = lyricsState.key == lyricsKey && lyricsState.loading
     val listState = rememberLazyListState()
     // 手动滑动后暂停自动滚动几秒,避免和用户抢滚动(Spotify 式)
     var autoScrollPausedUntil by remember { mutableStateOf(0L) }
 
-    LaunchedEffect(track?.key) {
-        val t = track
-        val key = t?.key
-        lyricsState = key to emptyList()
+    LaunchedEffect(lyricsKey) {
+        LyricsStore.ensure(track)
         autoScrollPausedUntil = 0L
         runCatching { listState.scrollToItem(0) }
-        if (t != null) {
-            lyricsLoadingKey = key
-            try {
-                val lines =
-                    if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
-                    else BiliApi.getSubtitles(t)
-                if (isActive) lyricsState = key to lines
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                if (isActive) lyricsState = key to emptyList()
-            } finally {
-                if (isActive && lyricsLoadingKey == key) lyricsLoadingKey = null
-            }
-        } else {
-            lyricsLoadingKey = null
-        }
     }
 
     LaunchedEffect(Unit) {

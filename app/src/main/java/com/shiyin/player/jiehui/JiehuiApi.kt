@@ -569,24 +569,30 @@ object JiehuiApi {
     /* ---------------- 歌词 ---------------- */
 
     /**
-     * 歌词:网易云官方 /api/song/lyric 优先,解灰站 /lyric 备选;
-     * 返回 lrc.lyric(LRC 时间轴文本),解析为歌词行;失败返回空。
-     * 官方无歌词(code=200 但 lrc 为空)时也回退解灰站再试一次。
+     * 歌词:解灰站 /lyric 优先(用户要求显示解灰网站那边得到的歌词;
+     * 此前网易云官方优先时解灰歌词整批显示不出来),解灰站拿不到/为空
+     * 再查网易云官方 /api/song/lyric 备选。两边都返回 lrc.lyric
+     * (LRC 时间轴文本),解析为歌词行;都失败返回空(UI 显示「无字幕」)。
      */
     suspend fun getLyrics(songId: Long): List<LyricLine> {
+        val fromJiehui = fetchLyrics("$BASE/lyric?id=$songId", referer = null)
+        if (fromJiehui.isNotEmpty()) return fromJiehui
+        return fetchLyrics(
+            "$NETEASE/api/song/lyric?id=$songId&lv=-1&kv=-1&tv=-1",
+            referer = "$NETEASE/",
+        )
+    }
+
+    /** 单个歌词接口请求+解析;失败/无歌词返回空,取消必须往外抛 */
+    private suspend fun fetchLyrics(url: String, referer: String?): List<LyricLine> {
         val res = try {
-            getJsonPreferNetease(
-                "$NETEASE/api/song/lyric?id=$songId&lv=-1&kv=-1&tv=-1",
-                "$BASE/lyric?id=$songId",
-                validate = { r ->
-                    (r.l("code") ?: -1L) == 200L && !r.o("lrc")?.s("lyric").isNullOrBlank()
-                },
-            )
+            getJson(url, referer = referer)
         } catch (e: CancellationException) {
             throw e // 切歌取消旧请求,不能吞掉后拿旧歌词覆盖新歌
         } catch (_: Exception) {
             null
         } ?: return emptyList()
+        if ((res.l("code") ?: 200L) != 200L) return emptyList()
         val lrc = res.o("lrc")?.s("lyric") ?: res.s("lrc") ?: return emptyList()
         val tag = Regex("""\[(\d+):(\d+(?:\.\d+)?)]""")
         val raw = mutableListOf<Pair<Long, String>>()
