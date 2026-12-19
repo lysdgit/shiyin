@@ -19,7 +19,7 @@ data class LocInfo(val province: String?, val city: String?)
  * 1. 首选 B站 zone 接口(HTTPS 国内直连最稳,省/市,格式与历史记录一致)
  * 2. 次选 myip.ipip.net(HTTPS,中文文本解析 省/市)
  * 3. 兜底 whois.pconline.com.cn(HTTPS 免 key,JSON 的 pro/city,GBK 编码)
- * 成功结果缓存 10 分钟;失败只缓存 30 秒,避免首次查询失败(切网、网络未就绪、
+ * 成功结果缓存 3 分钟(移动切换地址时更快更新);失败只缓存 30 秒,避免首次查询失败(切网、网络未就绪、
  * 定向免流下接口不可达等)后长时间所有记录都拿不到地址。
  * 省/市都为空视为失败,继续走下一接口。
  */
@@ -31,7 +31,7 @@ object IPLocation {
         .build()
 
     private val json = Json { ignoreUnknownKeys = true }
-    private const val CACHE_MS = 10 * 60 * 1000L
+    private const val CACHE_MS = 3 * 60 * 1000L
     private const val FAIL_CACHE_MS = 30 * 1000L
 
     @Volatile
