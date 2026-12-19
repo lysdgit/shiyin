@@ -59,6 +59,7 @@ import com.shiyin.player.data.Galbum
 import com.shiyin.player.player.PlayerBus
 import kotlinx.serialization.json.Json
 import com.shiyin.player.util.CrashLog
+import com.shiyin.player.util.httpsImageUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -190,7 +191,7 @@ fun SettingsTab() {
                 BiliAuth.isLoggedIn && account != null -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         AsyncImage(
-                            model = account.face,
+                            model = httpsImageUrl(account.face),
                             contentDescription = null,
                             modifier = Modifier
                                 .size(44.dp)
@@ -709,15 +710,6 @@ private fun MyFavFoldersSection() {
                     Modifier.fillMaxWidth().padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    AsyncImage(
-                        model = folder.cover,
-                        contentDescription = null,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant),
-                    )
-                    Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(folder.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1)
                         Text(

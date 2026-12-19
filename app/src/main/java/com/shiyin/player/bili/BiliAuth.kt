@@ -3,6 +3,7 @@ package com.shiyin.player.bili
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.runtime.mutableStateOf
+import com.shiyin.player.util.httpsImageUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -13,7 +14,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 已登录的 B站账号(仅展示用;登录 Cookie 单独存,不进歌单/历史 JSON) */
 data class BiliAccount(val mid: Long, val name: String, val face: String?)
@@ -57,6 +60,35 @@ object BiliAuth {
 
     val isLoggedIn: Boolean get() = cookie.isNotBlank() && account.value != null
 
+    /**
+     * 登录态代次:登录/退出/过期/换号每次变化 +1。LyricsStore 据此清字幕
+     * 缓存并重载当前曲目;请求开始时捕获的代次与完成时不一致,说明中途
+     * 登录态变了,该结果(可能是降级的)不能写进新登录态的缓存/状态。
+     */
+    private val authEpochCounter = AtomicInteger(0)
+    val authEpoch: Int get() = authEpochCounter.get()
+
+    /**
+     * 登录态变化监听(回调在调用线程执行,监听方自行切主线程)。
+     * 用监听而不是直接调用 LyricsStore,避免 BiliAuth 反向依赖播放层形成循环依赖。
+     */
+    private val authListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    fun addAuthListener(listener: () -> Unit) {
+        authListeners.add(listener)
+    }
+
+    private fun notifyAuthChanged() {
+        authEpochCounter.incrementAndGet()
+        for (listener in authListeners) {
+            try {
+                listener()
+            } catch (_: Exception) {
+                // 监听方异常不能影响登录/退出本身
+            }
+        }
+    }
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
@@ -71,7 +103,8 @@ object BiliAuth {
         val mid = p.getLong(KEY_MID, 0)
         val name = p.getString(KEY_NAME, "") ?: ""
         if (cookie.isNotBlank() && mid > 0) {
-            account.value = BiliAccount(mid, name, p.getString(KEY_FACE, null))
+            // 旧存档头像可能是 http 明文,读出时统一升级 https
+            account.value = BiliAccount(mid, name, httpsImageUrl(p.getString(KEY_FACE, null)))
         }
     }
 
@@ -79,11 +112,13 @@ object BiliAuth {
     fun cookieHeader(): String = cookie
 
     fun logout() {
+        val wasLoggedIn = cookie.isNotBlank() || account.value != null
         cookie = ""
         account.value = null
         expired.value = false
         prefs?.edit()?.clear()?.apply()
         BiliApi.cacheDelPrefix("sub:")
+        if (wasLoggedIn) notifyAuthChanged()
     }
 
     /** 接口明确返回未登录(-101)时调用:清 Cookie 避免反复带死登录态,保留账号信息供设置页提示 */
@@ -93,6 +128,7 @@ object BiliAuth {
         expired.value = true
         prefs?.edit()?.remove(KEY_COOKIE)?.apply()
         BiliApi.cacheDelPrefix("sub:")
+        notifyAuthChanged()
     }
 
     private fun saveLogin(cookies: Map<String, String>) {
@@ -100,15 +136,20 @@ object BiliAuth {
         expired.value = false
         prefs?.edit()?.putString(KEY_COOKIE, cookie)?.apply()
         BiliApi.cacheDelPrefix("sub:")
+        notifyAuthChanged()
     }
 
     private fun saveProfile(a: BiliAccount) {
+        val prev = account.value
         account.value = a
         prefs?.edit()
             ?.putLong(KEY_MID, a.mid)
             ?.putString(KEY_NAME, a.name)
             ?.putString(KEY_FACE, a.face)
             ?.apply()
+        // 首次拿到账号(isLoggedIn 此时才变 true)或换号时再通知一次;
+        // 同账号刷新头像/昵称不算登录态变化,不触发字幕重载
+        if (prev == null || prev.mid != a.mid) notifyAuthChanged()
     }
 
     /* ---------------- 扫码登录 ---------------- */
@@ -203,7 +244,7 @@ object BiliAuth {
                 BiliAccount(
                     mid = data?.str("mid")?.toLongOrNull() ?: account.value?.mid ?: 0,
                     name = data?.str("uname") ?: account.value?.name ?: "",
-                    face = data?.str("face")?.let { if (it.startsWith("//")) "https:$it" else it },
+                    face = httpsImageUrl(data?.str("face")),
                 ),
             )
             true

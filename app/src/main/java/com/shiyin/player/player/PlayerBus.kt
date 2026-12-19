@@ -18,6 +18,8 @@ import com.shiyin.player.data.PlayHistory
 import com.shiyin.player.data.Track
 import com.shiyin.player.jiehui.JiehuiApi
 import com.shiyin.player.util.IPLocation
+import com.shiyin.player.util.httpsImageUrl
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -113,31 +115,44 @@ object PlayerBus {
         val track = AppStore.queue.value.tracks.firstOrNull { it.key == item.mediaId } ?: return
         if (!track.isJiehui || track.songId == null) return
         coverVerifyJob = scope.launch {
-            val checked = runCatching { JiehuiApi.ensureCover(track) }.getOrNull() ?: return@launch
-            if (checked.cover.isNullOrBlank() || checked.cover == track.cover) return@launch
-            // 回写队列:按 key 定位(位置可能已变),只改这一首
-            val q = AppStore.queue.value
-            if (q.tracks.any { it.key == track.key && it.cover != checked.cover }) {
-                syncStore(
-                    q.tracks.map { if (it.key == track.key) it.copy(cover = checked.cover) else it },
-                    q.index,
-                )
+            // 取消(切歌)必须往外抛,不能吞掉后拿旧曲结果继续回写
+            val checked = try {
+                JiehuiApi.ensureCover(track)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
             }
-            // 回写歌单里同曲目的封面,下次打开就是对的
-            var galbumsChanged = false
-            for (g in AppStore.galbums.value) {
-                for (i in g.tracks.indices) {
-                    val t = g.tracks[i]
-                    if (t.key == track.key && t.cover != checked.cover) {
-                        g.tracks[i] = t.copy(cover = checked.cover)
-                        galbumsChanged = true
+            val newCover = httpsImageUrl(checked.cover) ?: return@launch
+            if (newCover != track.cover) {
+                // 回写队列:按 key 定位(位置可能已变),只改这一首
+                val q = AppStore.queue.value
+                if (q.tracks.any { it.key == track.key && it.cover != newCover }) {
+                    syncStore(
+                        q.tracks.map { if (it.key == track.key) it.copy(cover = newCover) else it },
+                        q.index,
+                    )
+                }
+                // 回写歌单里同曲目的封面,下次打开就是对的
+                var galbumsChanged = false
+                for (g in AppStore.galbums.value) {
+                    for (i in g.tracks.indices) {
+                        val t = g.tracks[i]
+                        if (t.key == track.key && t.cover != newCover) {
+                            g.tracks[i] = t.copy(cover = newCover)
+                            galbumsChanged = true
+                        }
                     }
                 }
+                if (galbumsChanged) {
+                    AppStore.galbums.value = AppStore.galbums.value.toList()
+                    AppStore.saveGalbums()
+                }
             }
-            if (galbumsChanged) {
-                AppStore.galbums.value = AppStore.galbums.value.toList()
-                AppStore.saveGalbums()
-            }
+            // 通知栏/锁屏封面来自 MediaSession 的当前 MediaItem,只回写队列
+            // 不会刷新它。即便队列封面本就正确、只是时间线里是旧图,也要补上。
+            // 放在回写之后:replace 触发的 transition 回调再校验时已是新封面,不会循环。
+            refreshCurrentArtwork(track.key, newCover)
         }
     }
 
@@ -173,6 +188,31 @@ object PlayerBus {
 
     /* ---------- MediaItem 构造 ---------- */
 
+    /**
+     * 把核对后的封面同步到当前 MediaItem,通知栏/锁屏随之刷新。
+     * 只在仍是当前曲目时替换;新 item 由旧 item buildUpon 而来,URI/mediaId
+     * 原样保留、仅 artworkUri 变化,replaceMediaItem 对同 URI 只改元数据
+     * 的替换是无缝的。不调用 seekTo/prepare/play/pause,播放位置与
+     * 播放/暂停状态都不受影响。
+     */
+    private fun refreshCurrentArtwork(mediaId: String, cover: String) {
+        val c = controller ?: return
+        val current = c.currentMediaItem ?: return
+        if (current.mediaId != mediaId) return
+        val index = c.currentMediaItemIndex
+        if (index < 0 || index >= c.mediaItemCount) return
+        val artworkUri = httpsImageUrl(cover)?.let { Uri.parse(it) } ?: return
+        if (current.mediaMetadata.artworkUri == artworkUri) return
+        val updated = current.buildUpon()
+            .setMediaMetadata(
+                current.mediaMetadata.buildUpon()
+                    .setArtworkUri(artworkUri)
+                    .build()
+            )
+            .build()
+        c.replaceMediaItem(index, updated)
+    }
+
     fun mediaItemFor(track: Track): MediaItem {
         val q = AppStore.settings.value.quality
         // 占位 URI 带来源:PlaybackService 按 source 分流解析(B站 playurl / 解灰 meting)
@@ -186,7 +226,7 @@ object PlayerBus {
         val meta = MediaMetadata.Builder()
             .setTitle(track.title)
             .setArtist(track.author)
-            .setArtworkUri(track.cover?.let { Uri.parse(it) })
+            .setArtworkUri(httpsImageUrl(track.cover)?.let { Uri.parse(it) })
             .build()
         return MediaItem.Builder()
             .setMediaId(track.key)

@@ -37,18 +37,24 @@ import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import com.shiyin.player.R
 import com.shiyin.player.bili.BiliApi
+import com.shiyin.player.util.httpsImageUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.IOException
 
-/** B站封面 URL 去掉 @ 裁剪参数(如 @480w_270h.webp),得到原图地址 */
-fun originalImageUrl(cover: String): String =
-    if (cover.contains('@')) cover.substringBefore('@') else cover
+/** B站封面 URL 去掉 @ 裁剪参数(如 @480w_270h.webp),得到原图地址;并统一升级 https */
+fun originalImageUrl(cover: String): String {
+    val trimmed = cover.trim()
+    val base = if (trimmed.contains('@')) trimmed.substringBefore('@') else trimmed
+    return httpsImageUrl(base) ?: base
+}
 
 /** 封面原图全屏查看:单击不关闭(避免误触),长按保存,右下角保存按钮 */
 @Composable
 fun CoverViewerOverlay(url: String, onDismiss: () -> Unit) {
+    // 原图加载与保存下载都走升级后的 https 地址,不吃调用方传进来的明文 URL
+    val imageUrl = httpsImageUrl(url) ?: url
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
@@ -57,7 +63,7 @@ fun CoverViewerOverlay(url: String, onDismiss: () -> Unit) {
         if (saving) return
         saving = true
         scope.launch(Dispatchers.IO) {
-            val msg = runCatching { CoverSaver.save(ctx, url) }
+            val msg = runCatching { CoverSaver.save(ctx, imageUrl) }
                 .fold({ it }, { "保存失败:${it.message}" })
             launch(Dispatchers.Main) {
                 saving = false
@@ -76,7 +82,7 @@ fun CoverViewerOverlay(url: String, onDismiss: () -> Unit) {
                 .background(Color.Black)
         ) {
             AsyncImage(
-                model = url,
+                model = imageUrl,
                 contentDescription = "封面原图",
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
@@ -133,8 +139,9 @@ fun CoverViewerOverlay(url: String, onDismiss: () -> Unit) {
 /** 保存封面原图:Android 10+ 写入系统相册 Pictures/Shiyin;更早版本写入应用图片目录 */
 private object CoverSaver {
     fun save(context: Context, url: String): String {
+        val imageUrl = httpsImageUrl(url) ?: url
         val bytes = runCatching {
-            val req = okhttp3.Request.Builder().url(url).header("User-Agent", BiliApi.UA).build()
+            val req = okhttp3.Request.Builder().url(imageUrl).header("User-Agent", BiliApi.UA).build()
             BiliApi.http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IOException("下载失败 HTTP ${resp.code}")
                 resp.body?.bytes() ?: throw IOException("空响应")
@@ -142,7 +149,7 @@ private object CoverSaver {
         }.getOrThrow()
 
         val ts = System.currentTimeMillis()
-        val ext = url.substringAfterLast('.', "").lowercase().take(4)
+        val ext = imageUrl.substringAfterLast('.', "").lowercase().take(4)
         val fileName = "shiyin-cover-$ts.${if (ext.isBlank()) "jpg" else ext}"
         val mime = when (ext) {
             "png" -> "image/png"

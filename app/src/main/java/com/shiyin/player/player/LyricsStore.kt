@@ -1,0 +1,235 @@
+package com.shiyin.player.player
+
+import androidx.compose.runtime.mutableStateOf
+import com.shiyin.player.bili.BiliApi
+import com.shiyin.player.bili.BiliAuth
+import com.shiyin.player.data.LyricLine
+import com.shiyin.player.data.LyricQuality
+import com.shiyin.player.data.LyricResult
+import com.shiyin.player.data.Track
+import com.shiyin.player.jiehui.JiehuiApi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+/**
+ * 歌词/字幕统一状态:播放页封面下预览行与全屏歌词页共用同一份,
+ * 不再各加载各的(此前两处独立 LaunchedEffect 独立请求,预览行会串台、
+ * 全屏页正常,两边对不上)。
+ *
+ * 音源严格分开:解灰走解灰站歌词(JiehuiApi.getLyricsResult,网易云备选为
+ * 降级),Bilibili 走 CC 字幕(BiliApi.getSubtitlesResult,AI 字幕优先),
+ * 没有就是空,UI 显示「无字幕」。状态带曲目 key,切歌瞬间旧歌词立即失效;
+ * 新请求取消旧请求,旧结果晚返回也不会写到新歌上。
+ *
+ * 降级结果不永久缓存:缓存带质量与 TTL(完整 6 小时/降级 5 分钟/空结果
+ * 45 秒负缓存),到期后 ensure 会重新请求升级;B站登录态变化时清字幕缓存、
+ * 取消在途请求并重载当前 B站曲目,未登录的人工字幕/空结果不能挡住
+ * 登录后的 AI 字幕(反之亦然),解灰曲目不受影响、保留显示。
+ */
+object LyricsStore {
+
+    data class State(
+        val key: String? = null,
+        val lines: List<LyricLine> = emptyList(),
+        val loading: Boolean = false,
+        val quality: LyricQuality = LyricQuality.EMPTY,
+        val source: String = "none",
+    )
+
+    val state = mutableStateOf(State())
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var job: Job? = null
+
+    /** 请求代次:快速切歌又切回来时,旧请求晚返回不能覆盖新请求的状态 */
+    private var generation = 0
+
+    /** 当前曲目(ensure 记录),登录态变化时据此重载 */
+    private var currentTrack: Track? = null
+
+    /** 已同步的登录态代次;与 BiliAuth.authEpoch 不一致说明登录态变了 */
+    private var lastSeenAuthEpoch: Int = BiliAuth.authEpoch
+
+    /** 歌词缓存条目(带质量/TTL,含空结果负缓存) */
+    private data class CacheEntry(val result: LyricResult, val expiresAt: Long)
+
+    /** LRU 上限 60 条(access-order LinkedHashMap,超限淘汰最久未用) */
+    private const val MAX_CACHE_ENTRIES = 60
+    private val cache = LinkedHashMap<String, CacheEntry>(16, 0.75f, true)
+
+    init {
+        // BiliAuth 只发通知不反向依赖本对象,避免循环依赖;回调切回主线程处理
+        BiliAuth.addAuthListener { scope.launch { onAuthChanged() } }
+    }
+
+    private fun ttlFor(quality: LyricQuality): Long = when (quality) {
+        LyricQuality.FULL -> 6 * 60 * 60 * 1000L
+        LyricQuality.DEGRADED -> 5 * 60 * 1000L
+        LyricQuality.EMPTY -> 45 * 1000L
+    }
+
+    private fun cacheGet(key: String): LyricResult? = synchronized(cache) {
+        val entry = cache[key] ?: return@synchronized null
+        if (System.currentTimeMillis() >= entry.expiresAt) {
+            cache.remove(key)
+            null
+        } else {
+            entry.result
+        }
+    }
+
+    private fun cachePut(key: String, result: LyricResult) {
+        synchronized(cache) {
+            val now = System.currentTimeMillis()
+            val it = cache.entries.iterator()
+            while (it.hasNext()) {
+                if (now >= it.next().value.expiresAt) it.remove()
+            }
+            cache[key] = CacheEntry(result, now + ttlFor(result.quality))
+            while (cache.size > MAX_CACHE_ENTRIES) {
+                val eldest = cache.entries.firstOrNull()?.key ?: break
+                cache.remove(eldest)
+            }
+        }
+    }
+
+    /** 只清 B站字幕缓存;解灰歌词与 B站登录态无关,保留 */
+    private fun clearBiliCache() {
+        synchronized(cache) {
+            val it = cache.entries.iterator()
+            while (it.hasNext()) {
+                if (!it.next().key.startsWith("jiehui:")) it.remove()
+            }
+        }
+    }
+
+    /** 缓存键:B站带登录态代次,登录/退出/过期后旧结果自然失效;解灰只带歌曲 id */
+    private fun cacheKeyFor(track: Track, key: String): String =
+        if (track.isJiehui) key else "$key|e${BiliAuth.authEpoch}"
+
+    /**
+     * 登录/退出/过期/换号:清 B站字幕缓存、取消在途请求、清当前 B站状态
+     * 并重载当前曲目;当前是解灰曲目时保留显示与在途请求,不打断。
+     * 幂等:lastSeenAuthEpoch 已同步时不重复处理(监听与 ensure 兜底共用)。
+     */
+    private fun onAuthChanged() {
+        val epoch = BiliAuth.authEpoch
+        if (epoch == lastSeenAuthEpoch) return
+        lastSeenAuthEpoch = epoch
+        clearBiliCache()
+        val track = currentTrack
+        if (track != null && track.isJiehui) return // 解灰歌词与登录态无关
+        generation++
+        job?.cancel()
+        job = null
+        if (track == null) return
+        state.value = State(keyOf(track), emptyList(), loading = false)
+        ensure(track)
+    }
+
+    /**
+     * 歌词专用曲目 key:带音源与精确 id,避免 Track.key 在 id 缺失时
+     * 碰撞成 jiehui:0 / av0:p1 把不同歌的歌词串到一起。
+     */
+    fun keyOf(track: Track?): String? {
+        val t = track ?: return null
+        return if (t.isJiehui) {
+            t.songId?.let { "jiehui:$it" }
+        } else {
+            val id = t.bvid?.takeIf { it.isNotBlank() } ?: t.aid?.let { "av$it" }
+            id?.let { "bili:$it:p${t.p}" }
+        }
+    }
+
+    /** 确保当前曲目的歌词已加载;同 key 已加载/加载中不重复请求 */
+    fun ensure(track: Track?) {
+        val key = keyOf(track)
+        if (key == null || track == null) {
+            currentTrack = null
+            generation++
+            job?.cancel()
+            job = null
+            val cur = state.value
+            if (cur.key != null || cur.lines.isNotEmpty() || cur.loading) {
+                state.value = State()
+            }
+            return
+        }
+        currentTrack = track
+        // 兜底同步登录态:监听还没跑到时 ensure 也能发现代次变化。
+        // 清 B站缓存与当前 B站降级/空状态后落到下面的正常加载流程
+        // (不直接 return,否则切到解灰曲目时会被误挡住不加载)
+        if (BiliAuth.authEpoch != lastSeenAuthEpoch) {
+            lastSeenAuthEpoch = BiliAuth.authEpoch
+            clearBiliCache()
+            if (!track.isJiehui) {
+                generation++
+                job?.cancel()
+                job = null
+                if (state.value.key == key) {
+                    state.value = State(key, emptyList(), loading = false)
+                }
+            }
+        }
+        val cur = state.value
+        if (cur.key == key && cur.loading && job?.isActive == true) return
+        // 先查缓存再判提前返回:旧逻辑同 key 空/降级状态会挡住缓存命中,
+        // 缓存里已有更好结果也显示不出来
+        val cacheKey = cacheKeyFor(track, key)
+        cacheGet(cacheKey)?.let { cached ->
+            if (cur.key != key || cur.lines != cached.lines ||
+                cur.quality != cached.quality || cur.loading
+            ) {
+                generation++
+                job?.cancel()
+                job = null
+                state.value = State(key, cached.lines, false, cached.quality, cached.source)
+            }
+            return
+        }
+        // 正在显示完整结果且缓存已过期/被淘汰:不重复请求
+        if (cur.key == key && cur.lines.isNotEmpty() && cur.quality == LyricQuality.FULL) return
+        // 降级/空结果缓存已过期(负缓存冷却结束)才走到这里重新请求升级;
+        // 同曲重载时保留现有降级歌词显示,切歌则先清空绝不残留上一首
+        val epochAtStart = BiliAuth.authEpoch
+        val gen = ++generation
+        job?.cancel()
+        state.value = State(
+            key = key,
+            lines = if (cur.key == key) cur.lines else emptyList(),
+            loading = true,
+            quality = if (cur.key == key) cur.quality else LyricQuality.EMPTY,
+            source = if (cur.key == key) cur.source else "none",
+        )
+        job = scope.launch {
+            try {
+                val result = if (track.isJiehui) {
+                    track.songId?.let { JiehuiApi.getLyricsResult(it) } ?: LyricResult.EMPTY
+                } else {
+                    BiliApi.getSubtitlesResult(track)
+                }
+                // 请求中途登录态变化:B站降级结果不写新登录态缓存/状态,
+                // 由登录态变化重载接管;解灰结果与登录态无关,照常写入
+                if (track.isJiehui || BiliAuth.authEpoch == epochAtStart) {
+                    cachePut(cacheKey, result)
+                    if (gen == generation && state.value.key == key) {
+                        state.value = State(key, result.lines, false, result.quality, result.source)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e // 切歌取消旧请求,不能吞掉后拿旧结果覆盖新歌
+            } catch (_: Exception) {
+                if (track.isJiehui || BiliAuth.authEpoch == epochAtStart) {
+                    cachePut(cacheKey, LyricResult.EMPTY) // 45s 负缓存,重进歌词页不重复全量请求
+                    if (gen == generation && state.value.key == key) {
+                        state.value = State(key, emptyList(), loading = false)
+                    }
+                }
+            }
+        }
+    }
+}
