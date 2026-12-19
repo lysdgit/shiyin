@@ -160,7 +160,7 @@ fun PlaylistsTab(nav: NavHostController) {
                         onClick = { deleting = g },
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .size(30.dp),
+                            .size(48.dp),
                     ) {
                         Icon(
                             painterResource(R.drawable.ic_trash),

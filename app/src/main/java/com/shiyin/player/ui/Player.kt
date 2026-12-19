@@ -36,6 +36,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -79,9 +80,10 @@ fun MiniBar(onOpenPlayer: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
-                indication = null,
+                indication = ripple(),
                 onClick = onOpenPlayer,
             )
             .padding(horizontal = 12.dp, vertical = 4.dp),
@@ -179,7 +181,7 @@ fun FullPlayer(nav: NavHostController) {
                 IconButton(
                     onClick = { nav.popBackStack() },
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .background(
                             Color.White.copy(alpha = if (dark) 0.12f else 0.6f),
                             CircleShape,

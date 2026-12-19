@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -292,8 +293,54 @@ fun SearchPage(nav: NavHostController) {
                 }
             }
             !SearchState.searched -> {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("搜一搜,或者点右上角粘贴列表", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                // 空状态:图标 + 说明 + 粘贴解析入口(避让底部玻璃栏,视觉居中)
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(bottom = BottomBarMetrics.clearHeight.value),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        Modifier.padding(horizontal = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(72.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_search),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(32.dp),
+                            )
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            "搜一搜 B 站视频或 UP主",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "也可以粘贴 BV 号、视频链接或收藏夹链接,直接解析播放",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(20.dp))
+                        Button(onClick = { PlayerBus.showPaste.value = true }) {
+                            Icon(
+                                painterResource(R.drawable.ic_queue),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("粘贴解析")
+                        }
+                    }
                 }
             }
             SearchState.type == "video" -> {
