@@ -1,10 +1,12 @@
 package com.shiyin.player.bili
 
 import com.shiyin.player.data.Galbum
+import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.PageRef
 import com.shiyin.player.data.Track
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -109,6 +111,8 @@ object BiliApi {
         ((this as? JsonObject)?.get(key) as? JsonPrimitive)?.content?.toDoubleOrNull()?.toInt()
     private fun JsonElement.l(key: String): Long? =
         ((this as? JsonObject)?.get(key) as? JsonPrimitive)?.content?.toDoubleOrNull()?.toLong()
+    private fun JsonElement.d(key: String): Double? =
+        ((this as? JsonObject)?.get(key) as? JsonPrimitive)?.content?.toDoubleOrNull()
     private fun JsonElement.items(): List<JsonElement> = (this as? JsonArray)?.toList() ?: emptyList()
 
     /** duration 字段:可能是数字也可能是 "3:25"(在本对象上取 duration 键) */
@@ -338,7 +342,7 @@ object BiliApi {
         return qs + "&w_rid=" + md5(qs + mixinKey)
     }
 
-    private fun formatArcSearch(d: JsonElement, page: Int): UserVideosResult {
+    private fun formatArcSearch(d: JsonElement, page: Int, ps: Int): UserVideosResult {
         val vlist = d.o("list")?.a("vlist")?.items().orEmpty()
         val items = vlist.map { v ->
             Track(
@@ -353,33 +357,35 @@ object BiliApi {
             )
         }
         val count = d.o("page")?.i("count") ?: items.size
-        return UserVideosResult(items, count, page * 30 >= count)
+        // 空页也视为到底,避免 UI 无限点「加载更多」空转
+        return UserVideosResult(items, count, items.isEmpty() || page * ps >= count)
     }
 
-    /** UP主视频列表: 老接口(移动端头)优先,wbi 签名接口兜底 */
-    suspend fun getUserVideos(mid: Long, page: Int): UserVideosResult {
-        try {
-            getCookie()
-            val res = getJson(
-                "https://api.bilibili.com/x/space/arc/search?mid=$mid&ps=30&pn=$page&order=pubdate",
-                mapOf(
-                    "user-agent" to BILI_UA,
-                    "accept" to "application/json, text/plain, */*",
-                    "referer" to "https://m.bilibili.com/space/$mid",
-                    "x-requested-with" to "XMLHttpRequest",
-                    "cookie" to cookieHeader(),
-                ),
-            )
-            if ((res.i("code") ?: -1) == 0 && res.o("data") != null) {
-                return formatArcSearch(res.o("data")!!, page)
-            }
-        } catch (_: Exception) {
-            // fallthrough to wbi
+    /** 老接口(移动端头)一页;失败抛 BiliException/IO 异常由调用方决定是否兜底 */
+    private suspend fun arcSearchOld(mid: Long, page: Int, ps: Int): UserVideosResult {
+        val res = getJson(
+            "https://api.bilibili.com/x/space/arc/search?mid=$mid&ps=$ps&pn=$page&order=pubdate",
+            mapOf(
+                "user-agent" to BILI_UA,
+                "accept" to "application/json, text/plain, */*",
+                "referer" to "https://m.bilibili.com/space/$mid",
+                "x-requested-with" to "XMLHttpRequest",
+                "cookie" to cookieHeader(),
+            ),
+        )
+        val code = res.i("code") ?: -1
+        if (code != 0 || res.o("data") == null) {
+            throw BiliException(code, res.s("message") ?: "老接口无数据")
         }
+        return formatArcSearch(res.o("data")!!, page, ps)
+    }
+
+    /** wbi 签名接口一页;withCookie=false 时不带 buvid(访客 cookie 有时反而触发未登录限制) */
+    private suspend fun arcSearchWbi(mid: Long, page: Int, ps: Int, withCookie: Boolean): UserVideosResult {
         val keys = getWbiKeys()
         val params = mapOf(
             "mid" to mid.toString(),
-            "ps" to "30",
+            "ps" to ps.toString(),
             "tid" to "0",
             "pn" to page.toString(),
             "web_location" to "1550101",
@@ -393,20 +399,74 @@ object BiliApi {
             "dm_img_inter" to "{\"ds\":[],\"wh\":[0,0,0],\"of\":[0,0,0]}",
         )
         val qs = wbiSign(params, keys)
-        val res = getBili(
-            "https://api.bilibili.com/x/space/wbi/arc/search?$qs",
-            mapOf(
-                "user-agent" to UA,
-                "accept" to "*/*",
-                "origin" to "https://space.bilibili.com",
-                "sec-fetch-site" to "same-site",
-                "sec-fetch-mode" to "cors",
-                "sec-fetch-dest" to "empty",
-                "referer" to "https://space.bilibili.com/$mid/video",
-                "cookie" to cookieHeader(),
-            ),
+        val headers = mutableMapOf(
+            "user-agent" to UA,
+            "accept" to "*/*",
+            "origin" to "https://space.bilibili.com",
+            "sec-fetch-site" to "same-site",
+            "sec-fetch-mode" to "cors",
+            "sec-fetch-dest" to "empty",
+            "referer" to "https://space.bilibili.com/$mid/video",
         )
-        return formatArcSearch(res.o("data") ?: JsonObject(emptyMap()), page)
+        if (withCookie) headers["cookie"] = cookieHeader()
+        val res = getBili("https://api.bilibili.com/x/space/wbi/arc/search?$qs", headers)
+        return formatArcSearch(res.o("data") ?: JsonObject(emptyMap()), page, ps)
+    }
+
+    /**
+     * UP主视频列表。Issue #1:旧版 ps=30,翻到第 12~14 页(360~420 个)时
+     * B站未登录/风控开始拦截(老接口失败、wbi 兜底报「账号未登录」)。
+     * 改善:每页 ps 提到上限 50(同样页数能多拿约 2/3);
+     * 老接口 → wbi 带 cookie → 刷新 buvid 后 wbi 重试 → wbi 不带 cookie,
+     * 任一成功即返回;全部被拦时把错误说准确(未登录限制),不误导用户找登录入口。
+     */
+    suspend fun getUserVideos(mid: Long, page: Int): UserVideosResult {
+        getCookie()
+        val ps = 50
+        var lastErr: Exception? = null
+
+        fun acceptable(r: UserVideosResult): Boolean =
+            r.items.isNotEmpty() || page == 1 || r.count <= (page - 1) * ps
+
+        try {
+            val r = arcSearchOld(mid, page, ps)
+            if (acceptable(r)) return r
+            lastErr = IOException("老接口返回空页")
+        } catch (e: Exception) {
+            lastErr = e
+        }
+        try {
+            val r = arcSearchWbi(mid, page, ps, withCookie = true)
+            if (acceptable(r)) return r
+            lastErr = IOException("wbi 接口返回空页")
+        } catch (e: Exception) {
+            lastErr = e
+        }
+        // 风控/未登录类错误:刷新 buvid 再试,并试一次不带 cookie
+        val code = (lastErr as? BiliException)?.code
+        if (code == -352 || code == -412 || code == 412 || code == -101) {
+            runCatching { getCookie(true) }
+            try {
+                val r = arcSearchWbi(mid, page, ps, withCookie = true)
+                if (acceptable(r)) return r
+            } catch (e: Exception) {
+                lastErr = e
+            }
+            try {
+                val r = arcSearchWbi(mid, page, ps, withCookie = false)
+                if (acceptable(r)) return r
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+        val err = lastErr ?: IOException("获取作品失败")
+        if (err is BiliException && (err.code == -101 || (err.message ?: "").contains("未登录"))) {
+            throw BiliException(
+                err.code,
+                "B站未登录限制:投稿列表翻到深页需要登录态,拾音暂未提供B站登录,已加载的作品可正常播放",
+            )
+        }
+        throw err
     }
 
     /* ---------------- 视频信息 ---------------- */
@@ -494,51 +554,139 @@ object BiliApi {
 
     /* ---------------- 收藏夹 ---------------- */
 
-    suspend fun fetchFavList(mediaId: String): FavList {
+    /**
+     * 收藏夹全量拉取。Issue #1:旧版 ps=20 且只循环 25 页,写死上限 500,
+     * 收藏夹上限 1000 时后一半加载不了。改为按 has_more 一直翻到尾
+     * (安全上限 100 页=2000 条),单页失败重试一次,页间稍作间隔防风控;
+     * onProgress(已加载数, 总数) 供 UI 显示进度。
+     */
+    suspend fun fetchFavList(
+        mediaId: String,
+        onProgress: ((loaded: Int, total: Int) -> Unit)? = null,
+    ): FavList {
         val items = mutableListOf<Track>()
+        val seen = mutableSetOf<String>()
         var title = "收藏夹 $mediaId"
         var author = ""
         var cover: String? = null
+        var total = 0
         val ps = 20
-        for (pn in 1..25) {
-            val res = getJson(
-                "https://api.bilibili.com/x/v3/fav/resource/list?media_id=$mediaId&platform=web&ps=$ps&pn=$pn",
-                mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/"),
-            )
-            val code = res.i("code") ?: -1
-            if (code != 0) {
-                if (pn == 1) throw BiliException(code, res.s("message") ?: "")
-                break
+        for (pn in 1..100) {
+            var res: JsonElement? = null
+            var lastErr: Exception? = null
+            for (attempt in 0..1) {
+                try {
+                    val r = getJson(
+                        "https://api.bilibili.com/x/v3/fav/resource/list?media_id=$mediaId&platform=web&ps=$ps&pn=$pn",
+                        mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/"),
+                    )
+                    val code = r.i("code") ?: -1
+                    if (code != 0) throw BiliException(code, r.s("message") ?: "")
+                    res = r
+                    break
+                } catch (e: Exception) {
+                    lastErr = e
+                    if (attempt == 0) delay(600)
+                }
+            }
+            if (res == null) {
+                if (pn == 1) throw lastErr ?: IOException("收藏夹加载失败")
+                break // 后续页实在拉不到就保留已加载部分,不整单失败
             }
             val d = res.o("data")
             if (pn == 1) {
                 title = decodeEntities(d?.o("info")?.s("title")).ifBlank { title }
                 author = decodeEntities(d?.o("info")?.o("upper")?.s("name") ?: "")
+                total = d?.o("info")?.i("media_count") ?: 0
             }
             val medias = d?.a("medias")?.items().orEmpty()
             for (m in medias) {
                 if ((m.i("type") ?: 0) == 2 && (m.s("bvid") != null || m.l("id") != null)) {
-                    items.add(
-                        Track(
-                            bvid = m.s("bvid"),
-                            aid = m.l("id"),
-                            p = 1,
-                            title = decodeEntities(m.s("title")),
-                            author = decodeEntities(m.o("upper")?.s("name") ?: ""),
-                            cover = httpsUrl(m.s("cover")),
-                            duration = m.dur(),
-                            pubdate = m.l("pubtime") ?: 0,
-                            pagesCount = 1,
-                        )
+                    val t = Track(
+                        bvid = m.s("bvid"),
+                        aid = m.l("id"),
+                        p = 1,
+                        title = decodeEntities(m.s("title")),
+                        author = decodeEntities(m.o("upper")?.s("name") ?: ""),
+                        cover = httpsUrl(m.s("cover")),
+                        duration = m.dur(),
+                        pubdate = m.l("pubtime") ?: 0,
+                        pagesCount = 1,
                     )
+                    if (seen.add(t.key)) items.add(t)
                 }
             }
             if (cover == null && items.isNotEmpty()) cover = items[0].cover
+            onProgress?.invoke(items.size, total)
             val hasMore = ((d as? JsonObject)?.get("has_more") as? JsonPrimitive)?.content
             if (hasMore == "false" || hasMore == "0") break
             if (medias.isEmpty()) break
+            if (total > 0 && pn * ps >= total) break
+            delay(120) // 页间间隔,避免连翻 50 页触发风控
         }
         return FavList(title, author, cover, items)
+    }
+
+    /* ---------------- CC 字幕(歌词) ---------------- */
+
+    /**
+     * B站视频字幕 → 歌词行(Issue #1 第 3 项)。
+     * 先 x/player/v2 取字幕列表,失败再 wbi 签名版 x/player/wbi/v2;
+     * 优先 AI 中文字幕(ai-zh),其次人工中文,再次任意 AI 字幕;
+     * subtitle_url 指向 JSON(body:[{from,to,content}],秒)。
+     * 无字幕/接口被拦时返回空列表,UI 隐藏歌词区即可。
+     */
+    suspend fun getSubtitles(track: Track): List<LyricLine> {
+        if (track.isJiehui) return emptyList()
+        val meta = ensureMeta(track)
+        val bvid = meta.bvid ?: return emptyList()
+        val cid = meta.cid ?: return emptyList()
+        val cacheKey = "sub:$bvid|$cid"
+        (cacheGet(cacheKey) as? List<LyricLine>)?.let { return it }
+
+        suspend fun subtitleList(wbi: Boolean): List<JsonElement> {
+            val url = if (!wbi) {
+                "https://api.bilibili.com/x/player/v2?bvid=${encodeParam(bvid)}&cid=$cid"
+            } else {
+                val qs = wbiSign(
+                    mapOf("aid" to (meta.aid ?: 0).toString(), "bvid" to bvid, "cid" to cid.toString()),
+                    getWbiKeys(),
+                )
+                "https://api.bilibili.com/x/player/wbi/v2?$qs"
+            }
+            val res = getBili(
+                url,
+                mapOf(
+                    "user-agent" to UA,
+                    "referer" to "https://www.bilibili.com/video/$bvid",
+                    "cookie" to cookieHeader(),
+                ),
+            )
+            return res.o("data")?.o("subtitle")?.a("subtitles")?.items().orEmpty()
+        }
+
+        val subs = runCatching { subtitleList(false) }.getOrDefault(emptyList())
+            .ifEmpty { runCatching { subtitleList(true) }.getOrDefault(emptyList()) }
+        val pick = subs.firstOrNull { (it.s("lan") ?: "").startsWith("ai-zh") }
+            ?: subs.firstOrNull { (it.s("lan") ?: "").startsWith("zh") }
+            ?: subs.firstOrNull { (it.s("lan") ?: "").startsWith("ai-") }
+            ?: subs.firstOrNull { !it.s("subtitle_url").isNullOrBlank() }
+        val subUrl = httpsUrl(pick?.s("subtitle_url")) ?: return emptyList()
+        val body = runCatching {
+            getJson(subUrl, mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/"))
+                .a("body")?.items().orEmpty()
+        }.getOrDefault(emptyList())
+        val lines = body.mapNotNull { b ->
+            val text = decodeEntities(b.s("content")).trim()
+            if (text.isEmpty()) null
+            else LyricLine(
+                fromMs = ((b.d("from") ?: 0.0) * 1000).toLong(),
+                toMs = ((b.d("to") ?: 0.0) * 1000).toLong(),
+                text = text,
+            )
+        }.sortedBy { it.fromMs }
+        if (lines.isNotEmpty()) cacheSet(cacheKey, lines, 30 * 60 * 1000)
+        return lines
     }
 
     /* ---------------- 粘贴文本解析 ---------------- */
@@ -567,7 +715,10 @@ object BiliApi {
         return null
     }
 
-    suspend fun parseText(text: String): ParseResult {
+    suspend fun parseText(
+        text: String,
+        onProgress: ((loaded: Int, total: Int) -> Unit)? = null,
+    ): ParseResult {
         val tokens = text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
         val errors = mutableListOf<String>()
         val favIds = mutableListOf<String>()
@@ -608,7 +759,7 @@ object BiliApi {
         val collections = mutableListOf<Galbum>()
         for (favId in favIds) {
             try {
-                val fav = fetchFavList(favId)
+                val fav = fetchFavList(favId, onProgress)
                 if (fav.items.isEmpty()) {
                     errors.add("收藏夹 $favId: 没有可播放的视频")
                     continue

@@ -59,8 +59,11 @@ import com.shiyin.player.R
 import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.bili.BiliUser
 import com.shiyin.player.data.AppStore
+import com.shiyin.player.data.Galbum
 import com.shiyin.player.data.Track
+import com.shiyin.player.jiehui.JiehuiAlbum
 import com.shiyin.player.jiehui.JiehuiApi
+import com.shiyin.player.jiehui.JiehuiArtist
 import com.shiyin.player.player.PlayerBus
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -75,6 +78,8 @@ object SearchState {
     var type by mutableStateOf("video") // video / user
     var videos = mutableStateListOf<Track>()
     var users = mutableStateListOf<BiliUser>()
+    var albums = mutableStateListOf<JiehuiAlbum>() // 解灰专辑搜索结果
+    var artists = mutableStateListOf<JiehuiArtist>() // 解灰歌手搜索结果
     var numResults by mutableStateOf(0)
     var page by mutableStateOf(0)
     var isEnd by mutableStateOf(false)
@@ -88,6 +93,8 @@ object SearchState {
     fun reset() {
         videos.clear()
         users.clear()
+        albums.clear()
+        artists.clear()
         page = 0
         isEnd = false
         numResults = 0
@@ -119,7 +126,21 @@ fun SearchPage(nav: NavHostController) {
             SearchState.loading = true
             SearchState.error = null
             try {
-                if (isJiehui) {
+                if (isJiehui && SearchState.type == "album") {
+                    val r = JiehuiApi.searchAlbums(kw, pageNo)
+                    if (fresh) SearchState.albums.clear()
+                    val known = SearchState.albums.map { it.id }.toHashSet()
+                    SearchState.albums.addAll(r.items.filter { known.add(it.id) })
+                    SearchState.numResults = r.numResults
+                    SearchState.isEnd = r.isEnd
+                } else if (isJiehui && SearchState.type == "artist") {
+                    val r = JiehuiApi.searchArtists(kw, pageNo)
+                    if (fresh) SearchState.artists.clear()
+                    val known = SearchState.artists.map { it.id }.toHashSet()
+                    SearchState.artists.addAll(r.items.filter { known.add(it.id) })
+                    SearchState.numResults = r.numResults
+                    SearchState.isEnd = r.isEnd
+                } else if (isJiehui) {
                     val r = JiehuiApi.search(kw)
                     SearchState.videos.clear()
                     SearchState.videos.addAll(r.items)
@@ -229,7 +250,7 @@ fun SearchPage(nav: NavHostController) {
                 value = SearchState.query,
                 onValueChange = { SearchState.query = it },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text(if (isJiehui) "搜索歌曲 / 歌手(解灰)" else "搜索 B 站视频 / UP主", style = MaterialTheme.typography.bodyMedium) },
+                placeholder = { Text(if (isJiehui) "搜索歌曲 / 专辑 / 歌手(解灰)" else "搜索 B 站视频 / UP主", style = MaterialTheme.typography.bodyMedium) },
                 singleLine = true,
                 shape = RoundedCornerShape(24.dp),
                 colors = TextFieldDefaults.colors(
@@ -246,10 +267,11 @@ fun SearchPage(nav: NavHostController) {
                     }
                 },
             )
-            if (!isJiehui) {
-                IconButton(onClick = { PlayerBus.showPaste.value = true }) {
-                    Icon(painterResource(R.drawable.ic_queue), contentDescription = "粘贴解析")
-                }
+            IconButton(onClick = { PlayerBus.showPaste.value = true }) {
+                Icon(
+                    painterResource(R.drawable.ic_queue),
+                    contentDescription = if (isJiehui) "粘贴导入歌单" else "粘贴解析",
+                )
             }
         }
         // 类型切换 + 计数 + 播放全部
@@ -269,7 +291,31 @@ fun SearchPage(nav: NavHostController) {
                 },
                 label = { Text(if (isJiehui) "歌曲" else "视频") },
             )
-            if (!isJiehui) {
+            if (isJiehui) {
+                // 解灰:单曲/专辑/歌手(和网站搜索类型切换一致)
+                Spacer(Modifier.width(8.dp))
+                FilterChip(
+                    selected = SearchState.type == "album",
+                    onClick = {
+                        if (SearchState.type != "album") {
+                            SearchState.type = "album"
+                            if (SearchState.searched) doSearch()
+                        }
+                    },
+                    label = { Text("专辑") },
+                )
+                Spacer(Modifier.width(8.dp))
+                FilterChip(
+                    selected = SearchState.type == "artist",
+                    onClick = {
+                        if (SearchState.type != "artist") {
+                            SearchState.type = "artist"
+                            if (SearchState.searched) doSearch()
+                        }
+                    },
+                    label = { Text("歌手") },
+                )
+            } else {
                 Spacer(Modifier.width(8.dp))
                 FilterChip(
                 selected = SearchState.type == "user",
@@ -348,27 +394,25 @@ fun SearchPage(nav: NavHostController) {
                         }
                         Spacer(Modifier.height(16.dp))
                         Text(
-                            if (isJiehui) "搜一搜歌曲或歌手" else "搜一搜 B 站视频或 UP主",
+                            if (isJiehui) "搜一搜歌曲、专辑或歌手" else "搜一搜 B 站视频或 UP主",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            if (isJiehui) "解灰音源:灰色/VIP 歌曲自动换源播放" else "也可以粘贴 BV 号、视频链接或收藏夹链接,直接解析播放",
+                            if (isJiehui) "解灰音源:灰色/VIP 歌曲自动换源播放,也可以粘贴网易云歌单链接导入整个歌单" else "也可以粘贴 BV 号、视频链接或收藏夹链接,直接解析播放",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        if (!isJiehui) {
-                            Spacer(Modifier.height(20.dp))
-                            Button(onClick = { PlayerBus.showPaste.value = true }) {
+                        Spacer(Modifier.height(20.dp))
+                        Button(onClick = { PlayerBus.showPaste.value = true }) {
                             Icon(
                                 painterResource(R.drawable.ic_queue),
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp),
                             )
-                                Spacer(Modifier.width(8.dp))
-                                Text("粘贴解析")
-                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (isJiehui) "粘贴导入歌单" else "粘贴解析")
                         }
                     }
                 }
@@ -406,6 +450,62 @@ fun SearchPage(nav: NavHostController) {
                                     style = MaterialTheme.typography.labelSmall,
                                 )
                             }
+                        }
+                    }
+                }
+            }
+            SearchState.type == "album" -> {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = BottomBarMetrics.clearHeight.value + 12.dp),
+                ) {
+                    itemsIndexed(SearchState.albums) { _, a ->
+                        JiehuiAlbumRow(a) { nav.navigate("jiehui-album/${a.id}") }
+                    }
+                    item {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (SearchState.loading) CircularProgressIndicator(Modifier.height(24.dp))
+                            else if (!SearchState.isEnd) TextButton(
+                                onClick = { loadPage(SearchState.page + 1, fresh = false) }
+                            ) { Text("加载更多") }
+                            else Text(
+                                "没有更多了",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    }
+                }
+            }
+            SearchState.type == "artist" -> {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = BottomBarMetrics.clearHeight.value + 12.dp),
+                ) {
+                    itemsIndexed(SearchState.artists) { _, a ->
+                        JiehuiArtistRow(a) { nav.navigate("jiehui-artist/${a.id}") }
+                    }
+                    item {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (SearchState.loading) CircularProgressIndicator(Modifier.height(24.dp))
+                            else if (!SearchState.isEnd) TextButton(
+                                onClick = { loadPage(SearchState.page + 1, fresh = false) }
+                            ) { Text("加载更多") }
+                            else Text(
+                                "没有更多了",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
                         }
                     }
                 }
@@ -499,85 +599,135 @@ fun Avatar(url: String?, size: Dp) {
     }
 }
 
-/** 粘贴解析弹窗 */
+/** 粘贴解析弹窗:B站模式解析 BV/收藏夹;解灰模式粘贴网易云歌单链接导入整个歌单 */
 @Composable
 fun PasteDialog() {
     var text by remember { mutableStateOf("") }
     var running by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf<String?>(null) }
+    // 解灰导入成功后切到成功态:已存歌单,可立即播放全部
+    var imported by remember { mutableStateOf<com.shiyin.player.jiehui.JiehuiPlaylist?>(null) }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
+    val isJiehui = AppStore.settings.value.source == "jiehui"
 
     AlertDialog(
         onDismissRequest = { PlayerBus.showPaste.value = false },
-        title = { Text("粘贴解析") },
+        title = { Text(if (isJiehui) "粘贴导入歌单" else "粘贴解析") },
         text = {
             Column {
-                Text(
-                    "支持 BV/av 号、视频链接、b23.tv 短链、收藏夹链接或 ID;多P视频和收藏夹将创建为歌单",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    minLines = 3,
-                    maxLines = 6,
-                )
-                if (running) {
+                val done = imported
+                if (done != null) {
+                    Text(
+                        "已导入歌单《${done.name}》,共 ${done.tracks.size} 首,已存为本地歌单。",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                } else {
+                    Text(
+                        if (isJiehui) {
+                            "粘贴网易云歌单链接(music.163.com/playlist?id=… 或 163cn.tv 短链)或歌单 ID,整单导入为本地歌单;私密歌单需要登录态,暂不支持"
+                        } else {
+                            "支持 BV/av 号、视频链接、b23.tv 短链、收藏夹链接或 ID;多P视频和收藏夹将创建为歌单"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.height(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("解析中…", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 3,
+                        maxLines = 6,
+                    )
+                    if (running) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.height(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(progress ?: "解析中…", style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                 }
             }
         },
         confirmButton = {
-            TextButton(
-                enabled = text.isNotBlank() && !running,
-                onClick = {
-                    running = true
-                    scope.launch {
-                        try {
-                            val r = BiliApi.parseText(text)
-                            val sb = StringBuilder()
-                            if (r.items.isNotEmpty()) {
-                                PlayerBus.addTracks(r.items)
-                                sb.append("已加入队列 ${r.items.size} 首")
+            val done = imported
+            if (done != null) {
+                TextButton(onClick = {
+                    PlayerBus.playAll(done.tracks)
+                    PlayerBus.showPaste.value = false
+                }) { Text("播放全部") }
+            } else {
+                TextButton(
+                    enabled = text.isNotBlank() && !running,
+                    onClick = {
+                        running = true
+                        progress = null
+                        scope.launch {
+                            try {
+                                if (isJiehui) {
+                                    val pl = JiehuiApi.importPlaylist(text) { loaded, total ->
+                                        progress = if (total > 0) {
+                                            "歌单导入中 $loaded/$total…"
+                                        } else {
+                                            "歌单加载中…"
+                                        }
+                                    }
+                                    AppStore.upsertGalbum(
+                                        Galbum(
+                                            id = "jiehui-playlist-${pl.id}",
+                                            title = pl.name,
+                                            author = "解灰导入",
+                                            cover = pl.cover,
+                                            tracks = pl.tracks.toMutableList(),
+                                        )
+                                    )
+                                    imported = pl
+                                } else {
+                                    val r = BiliApi.parseText(text) { loaded, total ->
+                                        progress = if (total > 0) "收藏夹加载中 $loaded/$total…" else "收藏夹加载中 $loaded…"
+                                    }
+                                    val sb = StringBuilder()
+                                    if (r.items.isNotEmpty()) {
+                                        PlayerBus.addTracks(r.items)
+                                        sb.append("已加入队列 ${r.items.size} 首")
+                                    }
+                                    for (g in r.collections) {
+                                        AppStore.upsertGalbum(g)
+                                        if (sb.isNotEmpty()) sb.append(";")
+                                        sb.append("歌单《${g.title}》${g.tracks.size}首")
+                                    }
+                                    if (r.errors.isNotEmpty()) {
+                                        if (sb.isNotEmpty()) sb.append(";")
+                                        sb.append("${r.errors.size} 条失败")
+                                    }
+                                    android.widget.Toast.makeText(
+                                        ctx,
+                                        if (sb.isEmpty()) "没有识别到内容" else sb.toString(),
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                    PlayerBus.showPaste.value = false
+                                }
+                            } catch (e: Exception) {
+                                android.widget.Toast.makeText(
+                                    ctx,
+                                    e.message ?: "解析失败",
+                                    android.widget.Toast.LENGTH_LONG,
+                                ).show()
+                            } finally {
+                                running = false
+                                progress = null
                             }
-                            for (g in r.collections) {
-                                AppStore.upsertGalbum(g)
-                                if (sb.isNotEmpty()) sb.append(";")
-                                sb.append("歌单《${g.title}》${g.tracks.size}首")
-                            }
-                            if (r.errors.isNotEmpty()) {
-                                if (sb.isNotEmpty()) sb.append(";")
-                                sb.append("${r.errors.size} 条失败")
-                            }
-                            android.widget.Toast.makeText(
-                                ctx,
-                                if (sb.isEmpty()) "没有识别到内容" else sb.toString(),
-                                android.widget.Toast.LENGTH_SHORT,
-                            ).show()
-                            PlayerBus.showPaste.value = false
-                        } catch (e: Exception) {
-                            android.widget.Toast.makeText(
-                                ctx,
-                                e.message ?: "解析失败",
-                                android.widget.Toast.LENGTH_SHORT,
-                            ).show()
-                        } finally {
-                            running = false
                         }
-                    }
-                },
-            ) { Text("解析") }
+                    },
+                ) { Text(if (isJiehui) "导入" else "解析") }
+            }
         },
         dismissButton = {
-            TextButton(onClick = { PlayerBus.showPaste.value = false }) { Text("取消") }
+            TextButton(onClick = { PlayerBus.showPaste.value = false }) {
+                Text(if (imported != null) "完成" else "取消")
+            }
         },
     )
 }

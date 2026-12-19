@@ -2,6 +2,7 @@ package com.shiyin.player.jiehui
 
 import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.bili.SearchResult
+import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.Track
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -14,9 +15,41 @@ import okhttp3.Request
 import java.io.IOException
 import java.net.URLEncoder
 
+/** 解灰专辑(专辑搜索/歌手专辑列表共用) */
+data class JiehuiAlbum(
+    val id: Long,
+    val name: String,
+    val artist: String,
+    val cover: String?,
+    val publishTime: Long, // 毫秒
+    val size: Int, // 曲数
+)
+
+/** 解灰歌手 */
+data class JiehuiArtist(
+    val id: Long,
+    val name: String,
+    val avatar: String?,
+    val albumSize: Int,
+    val musicSize: Int,
+    val alias: String,
+)
+
+data class JiehuiAlbumResult(val items: List<JiehuiAlbum>, val numResults: Int, val isEnd: Boolean)
+data class JiehuiArtistResult(val items: List<JiehuiArtist>, val numResults: Int, val isEnd: Boolean)
+
+/** 粘贴导入的网易云歌单 */
+data class JiehuiPlaylist(
+    val id: Long,
+    val name: String,
+    val cover: String?,
+    val tracks: List<Track>,
+)
+
 /**
  * 解灰网站音源(自建服务,网易云风格接口,无需登录):
- * 搜索 /cloudsearch、封面 /song/detail、取链 /meting/?type=url(302 到音频流)。
+ * 搜索 /cloudsearch(type 1单曲/10专辑/100歌手)、歌手专辑 /artist/album、
+ * 专辑曲目 /album、封面 /song/detail、取链 /meting/?type=url(302 到音频流)。
  */
 object JiehuiApi {
 
@@ -65,18 +98,175 @@ object JiehuiApi {
         return SearchResult(tracks, total, isEnd = true)
     }
 
-    private fun formatSong(v: JsonElement): Track? {
+    /** 专辑搜索(type=10,和网站单曲/专辑切换一致),每页 30,offset 分页 */
+    suspend fun searchAlbums(keyword: String, page: Int): JiehuiAlbumResult {
+        val offset = (page - 1) * 30
+        val res = getJson("$BASE/cloudsearch?keywords=${encodeParam(keyword)}&type=10&limit=30&offset=$offset")
+        if ((res.l("code") ?: -1L) != 200L) throw IOException("解灰专辑搜索失败")
+        val result = res.o("result")
+        val albums = result?.a("albums")?.items().orEmpty().mapNotNull { formatAlbum(it) }
+        val total = result?.l("albumCount")?.toInt() ?: albums.size
+        val hasMore = result?.s("hasMore") == "true"
+        return JiehuiAlbumResult(albums, total, isEnd = !hasMore || albums.isEmpty())
+    }
+
+    /** 歌手搜索(type=100),每页 30,offset 分页 */
+    suspend fun searchArtists(keyword: String, page: Int): JiehuiArtistResult {
+        val offset = (page - 1) * 30
+        val res = getJson("$BASE/cloudsearch?keywords=${encodeParam(keyword)}&type=100&limit=30&offset=$offset")
+        if ((res.l("code") ?: -1L) != 200L) throw IOException("解灰歌手搜索失败")
+        val result = res.o("result")
+        val artists = result?.a("artists")?.items().orEmpty().mapNotNull { formatArtist(it) }
+        val total = result?.l("artistCount")?.toInt() ?: artists.size
+        val hasMore = result?.s("hasMore") == "true"
+        return JiehuiArtistResult(artists, total, isEnd = !hasMore || artists.isEmpty())
+    }
+
+    /** 歌手专辑列表:/artist/album?id=&limit=50,offset 分页,more 表示还有下一页 */
+    suspend fun artistAlbums(artistId: Long, page: Int): JiehuiAlbumResult {
+        val offset = (page - 1) * 50
+        val res = getJson("$BASE/artist/album?id=$artistId&limit=50&offset=$offset")
+        if ((res.l("code") ?: -1L) != 200L) throw IOException("获取歌手专辑失败")
+        val albums = res.a("hotAlbums")?.items().orEmpty().mapNotNull { formatAlbum(it) }
+        val total = res.o("artist")?.l("albumSize")?.toInt() ?: albums.size
+        val more = res.s("more") == "true"
+        return JiehuiAlbumResult(albums, total, isEnd = !more || albums.isEmpty())
+    }
+
+    /**
+     * 专辑曲目:/album?id= 返回 album + songs[](mp3Url 是占位不可播,
+     * 播放仍走 meting 取链)。返回专辑信息 to 曲目列表,封面用专辑图补齐。
+     */
+    suspend fun albumTracks(albumId: Long): Pair<JiehuiAlbum?, List<Track>> {
+        val res = getJson("$BASE/album?id=$albumId")
+        if ((res.l("code") ?: -1L) != 200L) throw IOException("获取专辑曲目失败")
+        val album = res.o("album")?.let { formatAlbum(it) }
+        val songs = res.a("songs")?.items().orEmpty()
+            .ifEmpty { res.o("album")?.a("songs")?.items().orEmpty() }
+        var tracks = songs.mapNotNull { formatSong(it) }
+        if (!album?.cover.isNullOrBlank()) {
+            tracks = tracks.map { if (it.cover.isNullOrBlank()) it.copy(cover = album.cover) else it }
+        }
+        return album to tracks
+    }
+
+    /* ---------------- 粘贴歌单导入(同网站搜索框粘贴歌单链接) ---------------- */
+
+    /**
+     * 从粘贴文本解析网易云歌单 id:完整链接(music.163.com/playlist?id=、
+     * #/playlist?id=)、163cn.tv 短链(跟随重定向取最终地址)、纯数字 id。
+     * 解析不到返回 null。
+     */
+    suspend fun parsePlaylistId(text: String): Long? {
+        val t = text.trim()
+        // 纯数字 id
+        if (t.matches(Regex("""\d{3,}"""))) return t.toLongOrNull()
+        extractPlaylistId(t)?.let { return it }
+        // 短链:请求后看重定向到的最终地址(OkHttp 默认跟随重定向)
+        val short = Regex("""https?://163cn\.tv/[A-Za-z0-9]+""").find(t)?.value
+            ?: Regex("""163cn\.tv/[A-Za-z0-9]+""").find(t)?.value?.let { "https://$it" }
+            ?: return null
+        val finalUrl = withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder().url(short).header("User-Agent", BiliApi.UA).build()
+                BiliApi.http.newCall(req).execute().use { it.request.url.toString() }
+            }.getOrNull()
+        } ?: return null
+        return extractPlaylistId(finalUrl)
+    }
+
+    private fun extractPlaylistId(text: String): Long? {
+        // playlist?id=123 / playlist/123 两种形态
+        Regex("""playlist[/?#&]id=(\d+)""").find(text)?.let { return it.groupValues[1].toLongOrNull() }
+        Regex("""playlist/(\d+)""").find(text)?.let { return it.groupValues[1].toLongOrNull() }
+        return null
+    }
+
+    /**
+     * 导入整个歌单:/playlist/detail?id= 返回 playlist{name,coverImgUrl,
+     * trackCount,tracks[]}(曲目含 ar/al/dt)。私密歌单服务端回 needCookie,
+     * 抛带准确说明的 IOException。大歌单分片格式化并回调进度,不卡 UI。
+     */
+    suspend fun importPlaylist(
+        text: String,
+        onProgress: (loaded: Int, total: Int) -> Unit = { _, _ -> },
+    ): JiehuiPlaylist {
+        val id = parsePlaylistId(text)
+            ?: throw IOException("没识别到歌单链接,请粘贴网易云歌单链接或歌单 ID")
+        onProgress(0, 0)
+        val res = getJson("$BASE/playlist/detail?id=$id")
+        if (res.s("needCookie") == "true") {
+            throw IOException("这是私密歌单,需要网易云登录态才能读取,拾音暂不支持填 Cookie,请改用公开歌单")
+        }
+        if ((res.l("code") ?: -1L) != 200L) {
+            throw IOException(res.s("msg") ?: "歌单加载失败,可能不存在或已被删除")
+        }
+        val pl = res.o("playlist") ?: throw IOException("歌单加载失败,可能不存在或已被删除")
+        val songs = pl.a("tracks")?.items().orEmpty()
+        val total = pl.l("trackCount")?.toInt() ?: songs.size
+        val cover = pl.s("coverImgUrl")
+        val tracks = mutableListOf<Track>()
+        // 分片格式化+让出主线程,几千首的大歌单也有进度、不卡 UI
+        for ((i, chunk) in songs.chunked(200).withIndex()) {
+            chunk.mapNotNullTo(tracks) { formatSong(it) }
+            onProgress(tracks.size, total)
+            if (i < songs.size / 200) kotlinx.coroutines.yield()
+        }
+        val filled = if (!cover.isNullOrBlank()) {
+            tracks.map { if (it.cover.isNullOrBlank()) it.copy(cover = cover) else it }
+        } else tracks
+        // 按歌曲 id 去重,保持歌单顺序
+        val deduped = filled.distinctBy { it.key }
+        if (deduped.isEmpty()) throw IOException("歌单里没有可导入的歌曲")
+        return JiehuiPlaylist(
+            id = id,
+            name = pl.s("name")?.takeIf { it.isNotBlank() } ?: "导入歌单",
+            cover = cover,
+            tracks = deduped,
+        )
+    }
+
+    private fun formatAlbum(v: JsonElement): JiehuiAlbum? {
         val id = v.l("id") ?: return null
         val artists = v.a("artists")?.items().orEmpty()
             .mapNotNull { it.s("name")?.takeIf { n -> n.isNotBlank() } }
-        val album = v.o("album")
+        return JiehuiAlbum(
+            id = id,
+            name = v.s("name") ?: "",
+            artist = artists.joinToString(" / ").ifBlank { v.o("artist")?.s("name") ?: "" },
+            cover = v.s("picUrl") ?: v.s("blurPicUrl"),
+            publishTime = v.l("publishTime") ?: 0L,
+            size = v.l("size")?.toInt() ?: 0,
+        )
+    }
+
+    private fun formatArtist(v: JsonElement): JiehuiArtist? {
+        val id = v.l("id") ?: return null
+        val alias = (v.a("alias") ?: v.a("alia"))?.items().orEmpty()
+            .mapNotNull { (it as? JsonPrimitive)?.content?.takeIf { n -> n.isNotBlank() } }
+        return JiehuiArtist(
+            id = id,
+            name = v.s("name") ?: "",
+            avatar = v.s("img1v1Url") ?: v.s("picUrl"),
+            albumSize = v.l("albumSize")?.toInt() ?: 0,
+            musicSize = v.l("musicSize")?.toInt() ?: 0,
+            alias = alias.joinToString(" / "),
+        )
+    }
+
+    private fun formatSong(v: JsonElement): Track? {
+        val id = v.l("id") ?: return null
+        // 搜索结果用 artists/album/duration,专辑曲目等老接口可能用 ar/al/dt,都兼容
+        val artists = (v.a("artists") ?: v.a("ar"))?.items().orEmpty()
+            .mapNotNull { it.s("name")?.takeIf { n -> n.isNotBlank() } }
+        val album = v.o("album") ?: v.o("al")
         return Track(
             source = "jiehui",
             songId = id,
             title = v.s("name") ?: "",
             author = artists.joinToString(" / "),
             cover = album?.s("picUrl"),
-            duration = ((v.l("duration") ?: 0L) / 1000L).toInt(),
+            duration = ((v.l("duration") ?: v.l("dt") ?: 0L) / 1000L).toInt(),
             pagesCount = 1,
             pubdate = (album?.l("publishTime") ?: 0L) / 1000L,
         )
@@ -126,6 +316,31 @@ object JiehuiApi {
     suspend fun ensureCover(track: Track): Track {
         if (!track.isJiehui || !track.cover.isNullOrBlank()) return track
         return fillCovers(listOf(track)).firstOrNull() ?: track
+    }
+
+    /* ---------------- 歌词 ---------------- */
+
+    /** 解灰歌词:/lyric?id= 返回 lrc.lyric(LRC 时间轴文本),解析为歌词行;失败返回空 */
+    suspend fun getLyrics(songId: Long): List<LyricLine> {
+        val res = runCatching { getJson("$BASE/lyric?id=$songId") }.getOrNull() ?: return emptyList()
+        val lrc = res.o("lrc")?.s("lyric") ?: res.s("lrc") ?: return emptyList()
+        val tag = Regex("""\[(\d+):(\d+(?:\.\d+)?)]""")
+        val raw = mutableListOf<Pair<Long, String>>()
+        for (line in lrc.lineSequence()) {
+            val tags = tag.findAll(line).toList()
+            if (tags.isEmpty()) continue
+            val text = line.replace(tag, "").trim()
+            if (text.isEmpty()) continue
+            for (m in tags) {
+                val ms = m.groupValues[1].toLong() * 60_000 +
+                    (m.groupValues[2].toDouble() * 1000).toLong()
+                raw.add(ms to text)
+            }
+        }
+        val sorted = raw.sortedBy { it.first }
+        return sorted.mapIndexed { i, (ms, text) ->
+            LyricLine(ms, sorted.getOrNull(i + 1)?.first ?: (ms + 5000), text)
+        }
     }
 
     /* ---------------- 取链 ---------------- */

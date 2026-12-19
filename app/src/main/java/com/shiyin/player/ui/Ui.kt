@@ -46,6 +46,7 @@ import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -125,7 +126,9 @@ fun ShiyinApp() {
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            val backdrop = rememberLayerBackdrop()
+            // 路由/tab 变化时重建 backdrop:捕获层只建一次的话,进二级页/播放页再返回后
+            // 不会失效重录,底栏会采样到旧页背景(或未重绘的透明层),看起来没更新
+            val backdrop = key(route, currentTab) { rememberLayerBackdrop() }
             NavHost(
                 nav,
                 startDestination = "main",
@@ -151,6 +154,14 @@ fun ShiyinApp() {
                 composable("galbum/{id}") { entry ->
                     val id = entry.arguments?.getString("id") ?: ""
                     GalbumPage(nav, id)
+                }
+                composable("jiehui-album/{id}") { entry ->
+                    val id = entry.arguments?.getString("id")?.toLongOrNull() ?: 0L
+                    JiehuiAlbumPage(nav, id)
+                }
+                composable("jiehui-artist/{id}") { entry ->
+                    val id = entry.arguments?.getString("id")?.toLongOrNull() ?: 0L
+                    JiehuiArtistPage(nav, id)
                 }
                 composable("player") {
                     FullPlayer(nav)

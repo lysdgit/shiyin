@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -55,6 +56,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -64,10 +66,13 @@ import coil3.compose.AsyncImage
 import com.shiyin.player.R
 import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.data.AppStore
+import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.Track
+import com.shiyin.player.jiehui.JiehuiApi
 import com.shiyin.player.player.PlayerBus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /* ================= 迷你播放条 ================= */
 
@@ -138,6 +143,38 @@ fun FullPlayer(nav: NavHostController) {
     var dragAccum by remember { mutableFloatStateOf(0f) }
     var dialog by remember { mutableStateOf<String?>(null) }
     var coverViewer by remember { mutableStateOf(false) }
+    // 歌词:B站走 CC 字幕,解灰走 /lyric;开关持久化在设置里
+    var showLyrics by remember { mutableStateOf(AppStore.settings.value.showLyrics) }
+    var lyrics by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
+    var lyricsLoading by remember { mutableStateOf(false) }
+    val lyricsState = rememberLazyListState()
+
+    LaunchedEffect(track?.key, showLyrics) {
+        lyrics = emptyList()
+        val t = track
+        if (showLyrics && t != null) {
+            lyricsLoading = true
+            lyrics = runCatching {
+                if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
+                else BiliApi.getSubtitles(t)
+            }.getOrDefault(emptyList())
+            lyricsLoading = false
+        }
+    }
+
+    // 当前歌词行:最后一行 fromMs <= 播放位置
+    val currentLyric = if (lyrics.isEmpty()) -1 else {
+        var idx = -1
+        for (i in lyrics.indices) {
+            if (lyrics[i].fromMs <= position) idx = i else break
+        }
+        idx
+    }
+    LaunchedEffect(currentLyric, showLyrics) {
+        if (showLyrics && currentLyric >= 0) {
+            runCatching { lyricsState.animateScrollToItem(maxOf(0, currentLyric - 2)) }
+        }
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -248,6 +285,50 @@ fun FullPlayer(nav: NavHostController) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (showLyrics) {
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(148.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when {
+                        lyricsLoading -> Text(
+                            "歌词加载中…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        lyrics.isEmpty() -> Text(
+                            if (track?.isJiehui == true) "这首歌没有歌词" else "这个视频没有CC字幕",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        else -> LazyColumn(
+                            state = lyricsState,
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            itemsIndexed(lyrics) { i, line ->
+                                val active = i == currentLyric
+                                Text(
+                                    line.text,
+                                    style = if (active) MaterialTheme.typography.bodyLarge
+                                    else MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (active) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { PlayerBus.seekTo(line.fromMs) }
+                                        .padding(vertical = 4.dp, horizontal = 8.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(12.dp))
             // 进度
             val sliderValue = if (dragging) dragPos else {
@@ -356,6 +437,17 @@ fun FullPlayer(nav: NavHostController) {
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                     }
+                    TextButton(onClick = {
+                        showLyrics = !showLyrics
+                        AppStore.settings.value = AppStore.settings.value.copy(showLyrics = showLyrics)
+                        AppStore.saveSettings()
+                    }) {
+                        Text(
+                            "歌词",
+                            color = if (showLyrics) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                     TextButton(onClick = { PlayerBus.showQueue.value = true }) {
                         Text("列表", color = MaterialTheme.colorScheme.onSurface)
                     }
@@ -440,20 +532,77 @@ private fun OptionDialog(
 
 @Composable
 private fun SleepDialog(onDismiss: () -> Unit) {
-    val active = PlayerBus.sleepUntil.value != null
+    val until = PlayerBus.sleepUntil.value
+    val active = until != null
+    // 已有定时时滑杆停在剩余分钟数(向上取整到 5 分钟刻度),否则默认 30 分钟
+    var minutes by remember {
+        val remain = until?.let { ((it - System.currentTimeMillis()) / 60_000L).toInt() + 1 }
+        val init = ((remain ?: 30).coerceIn(5, 180) + 4) / 5 * 5
+        mutableFloatStateOf(init.toFloat())
+    }
+    val selected = minutes.roundToInt()
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("睡眠定时") },
         text = {
             Column {
-                listOf(15, 30, 60, 90).forEach { m ->
-                    TextButton(
-                        onClick = {
-                            PlayerBus.setSleepTimer(m)
-                            onDismiss()
-                        },
+                // 当前所选分钟数
+                Text(
+                    "$selected 分钟",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.fillMaxWidth(),
+                    textAlign = TextAlign.Center,
+                )
+                if (selected >= 60) {
+                    Text(
+                        "约 ${selected / 60} 小时" + if (selected % 60 > 0) " ${selected % 60} 分钟" else "",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("$m 分钟") }
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                // 带刻度的滑杆:5~180 分钟,每 5 分钟一刻度
+                Slider(
+                    value = minutes,
+                    onValueChange = { minutes = it },
+                    valueRange = 5f..180f,
+                    steps = (180 - 5) / 5 - 1,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                // 刻度标签
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    listOf(5, 30, 60, 90, 120, 180).forEach { m ->
+                        Text(
+                            "$m",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (m == selected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                // 常用快捷档:点选同步滑杆位置
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    listOf(15, 30, 60, 90).forEach { m ->
+                        TextButton(onClick = { minutes = m.toFloat() }) {
+                            Text(
+                                "$m 分钟",
+                                color = if (m == selected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = if (m == selected) FontWeight.Bold else FontWeight.Normal,
+                            )
+                        }
+                    }
                 }
                 if (active) {
                     TextButton(
@@ -466,7 +615,12 @@ private fun SleepDialog(onDismiss: () -> Unit) {
                 }
             }
         },
-        confirmButton = {},
+        confirmButton = {
+            TextButton(onClick = {
+                PlayerBus.setSleepTimer(selected)
+                onDismiss()
+            }) { Text(if (active) "修改定时" else "开启定时") }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
 }

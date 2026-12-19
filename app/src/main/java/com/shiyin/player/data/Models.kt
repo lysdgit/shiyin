@@ -41,6 +41,9 @@ data class Track(
     fun hasRef(): Boolean = if (isJiehui) songId != null else bvid != null || aid != null
 }
 
+/** 一行歌词/字幕(毫秒时间轴,B站CC字幕与解灰歌词共用) */
+data class LyricLine(val fromMs: Long, val toMs: Long, val text: String)
+
 /** 歌单 */
 @Serializable
 data class Galbum(
@@ -65,7 +68,8 @@ data class Settings(
     var stiff: Float = 200f,        // 滑块动画速度(越大越快)
     var stretchK: Float = 0.22f,    // 拖拽拉伸系数(0 = 不形变)
     var iconZoom: Float = 0.16f,    // tab 图标随滑块靠近的放大倍率
-    var listRowCard: Boolean = true, // 列表行淡色卡片底(给底栏玻璃提供大块材料,增强效果可见度)
+    var listRowCard: Boolean = true,
+    var showLyrics: Boolean = false, // 播放页显示歌词(B站CC字幕/解灰歌词) // 列表行淡色卡片底(给底栏玻璃提供大块材料,增强效果可见度)
     var buvid3: String? = null,
     var buvid4: String? = null,
 )
