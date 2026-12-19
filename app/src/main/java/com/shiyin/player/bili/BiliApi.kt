@@ -222,9 +222,13 @@ object BiliApi {
     /** buvid + 登录 Cookie 合并(登录可选,未登录只有 buvid,行为与旧版一致) */
     private fun cookieHeader(): String {
         val s = AppStore.settings.value
-        val buvid = "buvid3=${s.buvid3 ?: ""};buvid4=${s.buvid4 ?: ""}"
+        // buvid 还没取到时不要发 "buvid3=;buvid4=" 空值 cookie,可能触发风控/超时
+        val buvid = listOfNotNull(
+            s.buvid3?.takeIf { it.isNotBlank() }?.let { "buvid3=$it" },
+            s.buvid4?.takeIf { it.isNotBlank() }?.let { "buvid4=$it" },
+        ).joinToString(";")
         val login = BiliAuth.cookieHeader()
-        return if (login.isBlank()) buvid else "$buvid; $login"
+        return listOf(buvid, login).filter { it.isNotBlank() }.joinToString("; ")
     }
 
     /** 只带登录 Cookie(不带 buvid):playurl 等带 buvid 会 412 的接口用 */
@@ -733,66 +737,115 @@ object BiliApi {
         if (track.isJiehui) return emptyList()
         val meta = ensureMeta(track)
         val bvid = meta.bvid ?: return emptyList()
-        val cid = meta.cid ?: return emptyList()
-        val cacheKey = "sub:$bvid|$cid"
+        val cid = meta.cid?.takeIf { it > 0 } ?: return emptyList()
+        // 缓存带登录态:未登录拿到的人工字幕不能挡住登录后 AI 字幕,反之亦然;
+        // 只缓存成功非空,失败/无字幕不缓存,重进歌词页可重试
+        val cacheKey = "sub:$bvid|$cid|${if (BiliAuth.isLoggedIn) "login" else "guest"}"
         (cacheGet(cacheKey) as? List<LyricLine>)?.let { return it }
+        // 先确保 buvid 已取到(从歌单直接播放时可能还没走过搜索)
+        try {
+            getCookie()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // buvid 取不到也继续:登录 Cookie/无 cookie 仍可能拿到字幕列表
+        }
 
-        suspend fun subtitleList(wbi: Boolean): List<JsonElement> {
+        // 返回字幕列表 + 是否 need_login_subtitle(AI 字幕需登录才下发)
+        suspend fun subtitleList(wbi: Boolean, loginOnly: Boolean = false): Pair<List<JsonElement>, Boolean> {
             val url = if (!wbi) {
                 "https://api.bilibili.com/x/player/v2?bvid=${encodeParam(bvid)}&cid=$cid"
             } else {
-                val qs = wbiSign(
-                    mapOf("aid" to (meta.aid ?: 0).toString(), "bvid" to bvid, "cid" to cid.toString()),
-                    getWbiKeys(),
-                )
-                "https://api.bilibili.com/x/player/wbi/v2?$qs"
+                val params = mutableMapOf("bvid" to bvid, "cid" to cid.toString())
+                meta.aid?.takeIf { it > 0 }?.let { params["aid"] = it.toString() }
+                "https://api.bilibili.com/x/player/wbi/v2?${wbiSign(params, getWbiKeys())}"
             }
-            val res = getBili(
-                url,
-                mapOf(
-                    "user-agent" to UA,
-                    "referer" to "https://www.bilibili.com/video/$bvid",
-                    "cookie" to cookieHeader(),
-                ),
+            val cookie = if (loginOnly) BiliAuth.cookieHeader() else cookieHeader()
+            val headers = mutableMapOf(
+                "user-agent" to UA,
+                "referer" to "https://www.bilibili.com/video/$bvid",
             )
-            return res.o("data")?.o("subtitle")?.a("subtitles")?.items().orEmpty()
+            if (cookie.isNotBlank()) headers["cookie"] = cookie
+            val data = getBili(url, headers).o("data")
+            val subs = data?.o("subtitle")?.a("subtitles")?.items().orEmpty()
+            val needLogin = (data?.o("need_login_subtitle") as? JsonPrimitive)
+                ?.content?.toBooleanStrictOrNull() ?: false
+            return subs to needLogin
         }
 
-        suspend fun tryList(wbi: Boolean): List<JsonElement> = try {
-            subtitleList(wbi)
+        suspend fun tryList(
+            wbi: Boolean,
+            loginOnly: Boolean = false,
+        ): Pair<List<JsonElement>, Boolean> = try {
+            subtitleList(wbi, loginOnly)
         } catch (e: CancellationException) {
             throw e // 切歌取消旧请求,不能吞掉后拿旧结果覆盖新歌
         } catch (e: BiliException) {
             if (e.code == -101 && BiliAuth.isLoggedIn) BiliAuth.markExpired()
-            emptyList()
+            emptyList<JsonElement>() to false
         } catch (_: Exception) {
-            emptyList()
+            emptyList<JsonElement>() to false
         }
-        val subs = tryList(false).ifEmpty { tryList(true) }
-        val pick = subs.firstOrNull { (it.s("lan") ?: "").startsWith("ai-zh") }
-            ?: subs.firstOrNull { (it.s("lan") ?: "").startsWith("zh") }
-            ?: subs.firstOrNull { (it.s("lan") ?: "").startsWith("ai-") }
-            ?: subs.firstOrNull { !it.s("subtitle_url").isNullOrBlank() }
-        val subUrl = httpsUrl(pick?.s("subtitle_url")) ?: return emptyList()
-        val body = try {
-            getJson(subUrl, mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/"))
-                .a("body")?.items().orEmpty()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            emptyList()
+
+        fun hasAiZh(subs: List<JsonElement>): Boolean = subs.any {
+            (it.s("lan") ?: "").startsWith("ai-zh") && !it.s("subtitle_url").isNullOrBlank()
         }
-        val lines = body.mapNotNull { b ->
-            val text = decodeEntities(b.s("content")).trim()
-            if (text.isEmpty()) null
-            else LyricLine(
-                fromMs = ((b.d("from") ?: 0.0) * 1000).toLong(),
-                toMs = ((b.d("to") ?: 0.0) * 1000).toLong(),
-                text = text,
-            )
-        }.sortedBy { it.fromMs }
-        if (lines.isNotEmpty()) cacheSet(cacheKey, lines, 30 * 60 * 1000)
-        return lines
+
+        // 老接口优先;为空、或已登录却没拿到 AI 中文字幕时,再试 wbi 版合并去重;
+        // 仍为空且已登录时,最后试只带登录 Cookie(不带 buvid)——两条路结果
+        // 不一致正是"时好时坏"的来源,合并后以能拿到字幕的那条为准
+        var subs = tryList(false).first
+        if (subs.isEmpty() || (BiliAuth.isLoggedIn && !hasAiZh(subs))) {
+            val wbiSubs = tryList(true).first
+            if (wbiSubs.isNotEmpty()) {
+                val seen = subs.map { (it.s("lan") ?: "") + "|" + (it.s("subtitle_url") ?: "") }.toMutableSet()
+                subs = subs + wbiSubs.filter {
+                    seen.add((it.s("lan") ?: "") + "|" + (it.s("subtitle_url") ?: ""))
+                }
+            }
+        }
+        if (subs.isEmpty() && BiliAuth.isLoggedIn) {
+            subs = tryList(false, loginOnly = true).first
+        }
+
+        // 候选按优先级排:AI 中文 > 人工中文 > 任意 AI > 其他;无 URL 的条目
+        // (未登录占位)直接跳过,不能挡住后面有 URL 的人工字幕
+        fun priority(lan: String): Int = when {
+            lan.startsWith("ai-zh") -> 0
+            lan.startsWith("zh") -> 1
+            lan.startsWith("ai-") -> 2
+            else -> 3
+        }
+        val candidates = subs
+            .filter { !it.s("subtitle_url").isNullOrBlank() }
+            .sortedBy { priority(it.s("lan") ?: "") }
+
+        // 逐个候选拉正文:某个 URL 过期/失败就换下一个,不直接判无字幕
+        for (pick in candidates) {
+            val subUrl = httpsUrl(pick.s("subtitle_url")) ?: continue
+            val body = try {
+                getJson(subUrl, mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/"))
+                    .a("body")?.items().orEmpty()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val lines = body.mapNotNull { b ->
+                val text = decodeEntities(b.s("content")).trim()
+                if (text.isEmpty()) null
+                else LyricLine(
+                    fromMs = ((b.d("from") ?: 0.0) * 1000).toLong(),
+                    toMs = ((b.d("to") ?: 0.0) * 1000).toLong(),
+                    text = text,
+                )
+            }.sortedBy { it.fromMs }
+            if (lines.isNotEmpty()) {
+                cacheSet(cacheKey, lines, 30 * 60 * 1000)
+                return lines
+            }
+        }
+        return emptyList()
     }
 
     /* ---------------- 粘贴文本解析 ---------------- */
@@ -972,7 +1025,14 @@ object BiliApi {
      */
     suspend fun ensureMeta(track: Track): Track {
         if (track.isJiehui) return track // 解灰曲目不走 B站补全
-        if (track.cid != null && track.pages != null) return track
+        // 已有分P表时 cid 以分P表为准:旧 cid 可能是别的分P的,拿去请求
+        // 字幕/playurl 会拿到错分P或空结果
+        track.pages?.takeIf { it.isNotEmpty() }?.let { pages ->
+            val pg = pages.getOrNull(track.p.coerceIn(1, pages.size) - 1)
+            if (pg != null && pg.cid > 0) {
+                return if (track.cid == pg.cid) track else track.copy(cid = pg.cid)
+            }
+        }
         if (!track.hasRef()) return track
         return try {
             val info = videoInfo(track.bvid, track.aid)
@@ -986,7 +1046,7 @@ object BiliApi {
                 cover = track.cover ?: info.cover,
                 duration = track.duration.takeIf { it > 0 } ?: (pg?.duration ?: info.duration),
                 pagesCount = if (pages.size > 1) pages.size else 1,
-                cid = track.cid ?: pg?.cid ?: info.cid,
+                cid = pg?.cid?.takeIf { it > 0 } ?: track.cid ?: info.cid,
                 pages = track.pages ?: pages.takeIf { it.size > 1 },
             )
         } catch (e: CancellationException) {
