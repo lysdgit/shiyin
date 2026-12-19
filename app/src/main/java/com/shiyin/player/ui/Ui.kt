@@ -279,12 +279,6 @@ private fun GlassBottomBar(
                         }
                     },
                 )
-                // 半透明主题底色兜底:backdrop 万一没刷出来(透明)时文字仍可读;
-                // 正常时被毛玻璃采样覆盖,不影响观感,也不改用户的不透明度设置
-                .background(
-                    color = (if (dark) Color(0xFF181818) else Color(0xFFFBFBFB)).copy(alpha = 0.30f),
-                    shape = RoundedCornerShape(28.dp),
-                )
                 .drawBackdrop(
                     backdrop = backdrop,
                     shape = { RoundedCornerShape(28.dp) },
