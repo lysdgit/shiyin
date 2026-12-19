@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -51,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -65,7 +68,13 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.foundation.border
 import androidx.navigation.NavHostController
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
+import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import coil3.toBitmap
 import com.shiyin.player.R
 import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.data.AppStore
@@ -608,6 +617,55 @@ fun FullLyrics(nav: NavHostController) {
     val playing = PlayerBus.isPlaying.value
     val dark = isDarkTheme()
 
+    // 状态栏/导航栏与歌词背景融为一体:背景已全幅延伸到系统栏下(见 Ui.kt 路由处理),
+    // 图标黑白按「封面平均亮度与主题罩层混合后」的实际背景明暗切换,每首歌不同;
+    // 退出歌词页恢复跟随主题的原样式,不影响其他页面
+    val activity = LocalContext.current as? androidx.activity.ComponentActivity
+    val context = LocalContext.current
+    val overlayColor = MaterialTheme.colorScheme.background
+    var coverLuminance by remember(track?.cover) { mutableStateOf<Float?>(null) }
+    LaunchedEffect(track?.cover) {
+        val url = track?.cover?.replaceFirst("http://", "https://") ?: return@LaunchedEffect
+        coverLuminance = runCatching {
+            val result = SingletonImageLoader.get(context).execute(
+                ImageRequest.Builder(context).data(url).size(48).build()
+            )
+            val bmp = (result as? SuccessResult)?.image?.toBitmap() ?: return@runCatching null
+            val small = android.graphics.Bitmap.createScaledBitmap(bmp, 24, 24, true)
+            var sum = 0.0
+            for (y in 0 until small.height) for (x in 0 until small.width) {
+                val p = small.getPixel(x, y)
+                sum += (0.299 * android.graphics.Color.red(p) +
+                    0.587 * android.graphics.Color.green(p) +
+                    0.114 * android.graphics.Color.blue(p)) / 255.0
+            }
+            (sum / (small.width * small.height)).toFloat()
+        }.getOrNull()
+    }
+    // 顶部罩层 alpha 与下方渐变一致;混合后偏暗用白图标,偏亮用黑图标,无封面时跟随主题
+    val topAlpha = if (dark) 0.55f else 0.65f
+    val bgDark = coverLuminance?.let {
+        topAlpha * overlayColor.luminance() + (1 - topAlpha) * it < 0.45f
+    } ?: dark
+    DisposableEffect(activity, dark, bgDark) {
+        fun style(lightIcons: Boolean) =
+            if (lightIcons) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            else SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT
+            )
+        activity?.enableEdgeToEdge(
+            statusBarStyle = style(bgDark),
+            navigationBarStyle = style(bgDark),
+        )
+        onDispose {
+            // 恢复原样式:图标深浅跟随应用主题(与 Ui.kt 全局设置一致)
+            activity?.enableEdgeToEdge(
+                statusBarStyle = style(dark),
+                navigationBarStyle = style(dark),
+            )
+        }
+    }
+
     var position by remember { mutableStateOf(0L) }
     var duration by remember { mutableStateOf(0L) }
     var dragging by remember { mutableStateOf(false) }
@@ -699,7 +757,9 @@ listState.animateScrollToItem(maxOf(0, currentLyric - 3))
             )
         )
         Column(
-            Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = 24.dp),
+            // 背景全幅延伸到状态栏下,内容避让状态栏/导航栏
+            Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+                .padding(horizontal = 24.dp),
         ) {
             // 顶栏:收起 + 小封面/歌名/歌手
             Row(
