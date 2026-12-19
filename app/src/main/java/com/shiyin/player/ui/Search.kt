@@ -700,12 +700,16 @@ fun PasteDialog() {
                                     }
                                     if (r.errors.isNotEmpty()) {
                                         if (sb.isNotEmpty()) sb.append(";")
-                                        sb.append("${r.errors.size} 条失败")
+                                        sb.append(r.errors.first())
+                                    }
+                                    if (r.notes.isNotEmpty()) {
+                                        if (sb.isNotEmpty()) sb.append(";")
+                                        sb.append(r.notes.first())
                                     }
                                     android.widget.Toast.makeText(
                                         ctx,
                                         if (sb.isEmpty()) "没有识别到内容" else sb.toString(),
-                                        android.widget.Toast.LENGTH_SHORT,
+                                        android.widget.Toast.LENGTH_LONG,
                                     ).show()
                                     PlayerBus.showPaste.value = false
                                 }

@@ -8,6 +8,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import com.shiyin.player.bili.BiliAuth
 import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.PlayHistory
 import com.shiyin.player.player.PlayerBus
@@ -31,6 +32,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         CrashLog.install(this)
         AppStore.load(this)
+        BiliAuth.init(this)
         PlayHistory.load(this)
         PlayerBus.connect(this)
         if (Build.VERSION.SDK_INT >= 33) {

@@ -5,6 +5,11 @@ import com.shiyin.player.bili.SearchResult
 import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.Track
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -47,9 +52,10 @@ data class JiehuiPlaylist(
 )
 
 /**
- * 解灰网站音源(自建服务,网易云风格接口,无需登录):
- * 搜索 /cloudsearch(type 1单曲/10专辑/100歌手)、歌手专辑 /artist/album、
- * 专辑曲目 /album、封面 /song/detail、取链 /meting/?type=url(302 到音频流)。
+ * 解灰音源:搜索类查询优先直连网易云官方免登录接口(music.163.com/api/...,
+ * 解灰站本就是转发网易云,字段同构,直连更快),官方失败/被风控时自动回退
+ * 解灰站同名接口保证可用;真正播放取链只走解灰站 /meting/?type=url
+ * (302 到音频流,含音质与 stream 代理)。
  */
 object JiehuiApi {
 
@@ -67,8 +73,10 @@ object JiehuiApi {
         ((this as? JsonObject)?.get(key) as? JsonPrimitive)?.content?.toDoubleOrNull()?.toLong()
     private fun JsonElement.items(): List<JsonElement> = (this as? JsonArray)?.toList() ?: emptyList()
 
-    private suspend fun getJson(url: String): JsonElement = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url(url).header("User-Agent", BiliApi.UA).build()
+    private suspend fun getJson(url: String, referer: String? = null): JsonElement = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(url).header("User-Agent", BiliApi.UA)
+            .apply { if (referer != null) header("Referer", referer) }
+            .build()
         BiliApi.http.newCall(req).execute().use { resp ->
             val body = resp.body?.string() ?: throw IOException("空响应")
             if (!resp.isSuccessful) throw IOException("解灰服务返回 ${resp.code}")
@@ -79,6 +87,40 @@ object JiehuiApi {
     private fun encodeParam(v: String): String =
         URLEncoder.encode(v, "UTF-8").replace("+", "%20")
 
+    /* ---------------- 网易云官方优先、解灰站回退 ---------------- */
+
+    private const val NETEASE = "https://music.163.com"
+
+    /**
+     * 官方接口风控冷却:被限流/风控(code=-460、403、429)后 5 分钟内
+     * 直接走解灰站,不再每次搜索都先撞一次官方拖慢速度;其他失败冷却 60 秒。
+     */
+    @Volatile
+    private var neteaseBlockedUntil = 0L
+
+    /**
+     * 先查网易云官方(带 Referer),code=200 才采用;失败/风控/格式不对
+     * 自动回退解灰站原接口。validate 供歌单等需要额外完整性校验的场景用,
+     * 校验不过同样回退。
+     */
+    private suspend fun getJsonPreferNetease(
+        neteaseUrl: String,
+        jiehuiUrl: String,
+        validate: (JsonElement) -> Boolean = { (it.l("code") ?: -1L) == 200L },
+    ): JsonElement {
+        if (System.currentTimeMillis() >= neteaseBlockedUntil) {
+            val res = runCatching { getJson(neteaseUrl, referer = "$NETEASE/") }.getOrNull()
+            if (res != null && validate(res)) return res
+            val code = res?.l("code")
+            // code=200 但完整性校验不过(如歌单曲目截断/无歌词)不算风控,不进冷却
+            if (code != 200L) {
+                val risk = code == -460L || code == 403L || code == 429L
+                neteaseBlockedUntil = System.currentTimeMillis() + if (risk) 300_000L else 60_000L
+            }
+        }
+        return getJson(jiehuiUrl)
+    }
+
     /* ---------------- 搜索 ---------------- */
 
     /**
@@ -87,7 +129,10 @@ object JiehuiApi {
      * 封面搜索接口不带直链,批量用 /song/detail 一次补齐(1 个请求)。
      */
     suspend fun search(keyword: String): SearchResult {
-        val res = getJson("$BASE/cloudsearch?keywords=${encodeParam(keyword)}&limit=30")
+        val res = getJsonPreferNetease(
+            "$NETEASE/api/cloudsearch/pc?s=${encodeParam(keyword)}&type=1&limit=30&offset=0",
+            "$BASE/cloudsearch?keywords=${encodeParam(keyword)}&limit=30",
+        )
         if ((res.l("code") ?: -1L) != 200L) throw IOException("解灰搜索失败")
         val result = res.o("result")
         val songs = result?.a("songs")?.items().orEmpty()
@@ -101,19 +146,25 @@ object JiehuiApi {
     /** 专辑搜索(type=10,和网站单曲/专辑切换一致),每页 30,offset 分页 */
     suspend fun searchAlbums(keyword: String, page: Int): JiehuiAlbumResult {
         val offset = (page - 1) * 30
-        val res = getJson("$BASE/cloudsearch?keywords=${encodeParam(keyword)}&type=10&limit=30&offset=$offset")
+        val res = getJsonPreferNetease(
+            "$NETEASE/api/cloudsearch/pc?s=${encodeParam(keyword)}&type=10&limit=30&offset=$offset",
+            "$BASE/cloudsearch?keywords=${encodeParam(keyword)}&type=10&limit=30&offset=$offset",
+        )
         if ((res.l("code") ?: -1L) != 200L) throw IOException("解灰专辑搜索失败")
         val result = res.o("result")
         val albums = result?.a("albums")?.items().orEmpty().mapNotNull { formatAlbum(it) }
         val total = result?.l("albumCount")?.toInt() ?: albums.size
         val hasMore = result?.s("hasMore") == "true"
-        return JiehuiAlbumResult(albums, total, isEnd = !hasMore || albums.isEmpty())
+        return JiehuiAlbumResult(fillAlbumCovers(albums), total, isEnd = !hasMore || albums.isEmpty())
     }
 
     /** 歌手搜索(type=100),每页 30,offset 分页 */
     suspend fun searchArtists(keyword: String, page: Int): JiehuiArtistResult {
         val offset = (page - 1) * 30
-        val res = getJson("$BASE/cloudsearch?keywords=${encodeParam(keyword)}&type=100&limit=30&offset=$offset")
+        val res = getJsonPreferNetease(
+            "$NETEASE/api/cloudsearch/pc?s=${encodeParam(keyword)}&type=100&limit=30&offset=$offset",
+            "$BASE/cloudsearch?keywords=${encodeParam(keyword)}&type=100&limit=30&offset=$offset",
+        )
         if ((res.l("code") ?: -1L) != 200L) throw IOException("解灰歌手搜索失败")
         val result = res.o("result")
         val artists = result?.a("artists")?.items().orEmpty().mapNotNull { formatArtist(it) }
@@ -125,12 +176,15 @@ object JiehuiApi {
     /** 歌手专辑列表:/artist/album?id=&limit=50,offset 分页,more 表示还有下一页 */
     suspend fun artistAlbums(artistId: Long, page: Int): JiehuiAlbumResult {
         val offset = (page - 1) * 50
-        val res = getJson("$BASE/artist/album?id=$artistId&limit=50&offset=$offset")
+        val res = getJsonPreferNetease(
+            "$NETEASE/api/artist/albums/$artistId?limit=50&offset=$offset",
+            "$BASE/artist/album?id=$artistId&limit=50&offset=$offset",
+        )
         if ((res.l("code") ?: -1L) != 200L) throw IOException("获取歌手专辑失败")
         val albums = res.a("hotAlbums")?.items().orEmpty().mapNotNull { formatAlbum(it) }
         val total = res.o("artist")?.l("albumSize")?.toInt() ?: albums.size
         val more = res.s("more") == "true"
-        return JiehuiAlbumResult(albums, total, isEnd = !more || albums.isEmpty())
+        return JiehuiAlbumResult(fillAlbumCovers(albums), total, isEnd = !more || albums.isEmpty())
     }
 
     /**
@@ -138,14 +192,17 @@ object JiehuiApi {
      * 播放仍走 meting 取链)。返回专辑信息 to 曲目列表,封面用专辑图补齐。
      */
     suspend fun albumTracks(albumId: Long): Pair<JiehuiAlbum?, List<Track>> {
-        val res = getJson("$BASE/album?id=$albumId")
+        val res = getJsonPreferNetease("$NETEASE/api/album/$albumId", "$BASE/album?id=$albumId")
         if ((res.l("code") ?: -1L) != 200L) throw IOException("获取专辑曲目失败")
         val album = res.o("album")?.let { formatAlbum(it) }
         val songs = res.a("songs")?.items().orEmpty()
             .ifEmpty { res.o("album")?.a("songs")?.items().orEmpty() }
         var tracks = songs.mapNotNull { formatSong(it) }
-        if (!album?.cover.isNullOrBlank()) {
-            tracks = tracks.map { if (it.cover.isNullOrBlank()) it.copy(cover = album.cover) else it }
+        tracks = if (!album?.cover.isNullOrBlank()) {
+            tracks.map { if (it.cover.isNullOrBlank()) it.copy(cover = album.cover) else it }
+        } else {
+            // 专辑本身没封面时逐首补(网易云官方优先),别整页空白
+            fillCovers(tracks)
         }
         return album to tracks
     }
@@ -194,14 +251,25 @@ object JiehuiApi {
         val id = parsePlaylistId(text)
             ?: throw IOException("没识别到歌单链接,请粘贴网易云歌单链接或歌单 ID")
         onProgress(0, 0)
-        val res = getJson("$BASE/playlist/detail?id=$id")
+        // 官方 v3 歌单详情优先;曲目不完整(只有 trackIds、tracks 被截断)时回退解灰站拿全量
+        val res = getJsonPreferNetease(
+            "$NETEASE/api/v3/playlist/detail?id=$id&n=100000&s=8",
+            "$BASE/playlist/detail?id=$id",
+            validate = { r ->
+                val pl = r.o("playlist") ?: r.o("result")
+                val trackCount = pl?.l("trackCount") ?: 0L
+                val got = pl?.a("tracks")?.items()?.size ?: 0
+                (r.l("code") ?: -1L) == 200L && pl != null && got > 0 && got >= trackCount
+            },
+        )
         if (res.s("needCookie") == "true") {
             throw IOException("这是私密歌单,需要网易云登录态才能读取,拾音暂不支持填 Cookie,请改用公开歌单")
         }
         if ((res.l("code") ?: -1L) != 200L) {
             throw IOException(res.s("msg") ?: "歌单加载失败,可能不存在或已被删除")
         }
-        val pl = res.o("playlist") ?: throw IOException("歌单加载失败,可能不存在或已被删除")
+        val pl = res.o("playlist") ?: res.o("result")
+            ?: throw IOException("歌单加载失败,可能不存在或已被删除")
         val songs = pl.a("tracks")?.items().orEmpty()
         val total = pl.l("trackCount")?.toInt() ?: songs.size
         val cover = pl.s("coverImgUrl")
@@ -212,9 +280,12 @@ object JiehuiApi {
             onProgress(tracks.size, total)
             if (i < songs.size / 200) kotlinx.coroutines.yield()
         }
-        val filled = if (!cover.isNullOrBlank()) {
-            tracks.map { if (it.cover.isNullOrBlank()) it.copy(cover = cover) else it }
-        } else tracks
+        // 缺封面的先按歌曲补详细封面(大歌单只做批量,不逐首重试免得打爆服务),
+        // 仍补不到才用歌单封面兜底,避免整单都是同一张图
+        var filled = fillCovers(tracks, thorough = tracks.size <= 300)
+        if (!cover.isNullOrBlank()) {
+            filled = filled.map { if (it.cover.isNullOrBlank()) it.copy(cover = cover) else it }
+        }
         // 按歌曲 id 去重,保持歌单顺序
         val deduped = filled.distinctBy { it.key }
         if (deduped.isEmpty()) throw IOException("歌单里没有可导入的歌曲")
@@ -234,7 +305,7 @@ object JiehuiApi {
             id = id,
             name = v.s("name") ?: "",
             artist = artists.joinToString(" / ").ifBlank { v.o("artist")?.s("name") ?: "" },
-            cover = v.s("picUrl") ?: v.s("blurPicUrl"),
+            cover = v.s("picUrl")?.takeIf { it.isNotBlank() } ?: v.s("blurPicUrl")?.takeIf { it.isNotBlank() },
             publishTime = v.l("publishTime") ?: 0L,
             size = v.l("size")?.toInt() ?: 0,
         )
@@ -265,7 +336,9 @@ object JiehuiApi {
             songId = id,
             title = v.s("name") ?: "",
             author = artists.joinToString(" / "),
-            cover = album?.s("picUrl"),
+            cover = album?.s("picUrl")?.takeIf { it.isNotBlank() }
+                ?: album?.s("blurPicUrl")?.takeIf { it.isNotBlank() },
+            albumId = album?.l("id")?.takeIf { it > 0 },
             duration = ((v.l("duration") ?: v.l("dt") ?: 0L) / 1000L).toInt(),
             pagesCount = 1,
             pubdate = (album?.l("publishTime") ?: 0L) / 1000L,
@@ -292,19 +365,59 @@ object JiehuiApi {
         return tracks.sortedByDescending { score(it) }
     }
 
-    /** 批量补封面:/song/detail?ids=1,2,3 一次拿全部 picUrl,失败原样返回 */
-    private suspend fun fillCovers(tracks: List<Track>): List<Track> {
+    /**
+     * 批量补封面。根源:搜索接口 album 只有 picId 没有 picUrl,封面全靠 detail 补;
+     * 而 detail 批量请求会丢歌(返回 songs 少于请求 ids),旧逻辑只发一次批量、
+     * 缺失的不重试,丢的那几首就一直没封面。
+     * 现在分层补:网易云官方 detail 批量 -> 解灰站 detail 批量 -> 逐首单查重试
+     * -> 按专辑 id 查 /album 取图。逐首/专辑阶段限并发 4,大歌单 thorough=false
+     * 时只做批量阶段,避免请求打爆服务。
+     */
+    private suspend fun fillCovers(tracks: List<Track>, thorough: Boolean = true): List<Track> {
         val need = tracks.filter { it.cover.isNullOrBlank() && it.songId != null }
         if (need.isEmpty()) return tracks
-        val covers = runCatching {
-            val ids = need.joinToString(",") { it.songId.toString() }
-            val res = getJson("$BASE/song/detail?ids=$ids")
-            res.a("songs")?.items().orEmpty().mapNotNull { s ->
-                val id = s.l("id") ?: return@mapNotNull null
-                val pic = s.o("album")?.s("picUrl") ?: return@mapNotNull null
-                id to pic
-            }.toMap()
-        }.getOrDefault(emptyMap())
+        val covers = mutableMapOf<Long, String>()
+        var missing = need.mapNotNull { it.songId }.distinct()
+
+        // 1) 网易云官方批量(封面本来就来自网易云,优先直查)
+        covers += neteaseDetailCovers(missing)
+        missing = missing.filter { it !in covers }
+        // 2) 解灰站批量备选
+        if (missing.isNotEmpty()) {
+            covers += jiehuiDetailCovers(missing)
+            missing = missing.filter { it !in covers }
+        }
+        // 3) 批量丢歌的逐首单查重试(两边各试一次),限并发
+        if (thorough && missing.isNotEmpty()) {
+            val sem = Semaphore(4)
+            val singles = coroutineScope {
+                missing.map { id ->
+                    async {
+                        sem.withPermit {
+                            val pic = neteaseDetailCovers(listOf(id))[id]
+                                ?: jiehuiDetailCovers(listOf(id))[id]
+                            pic?.let { id to it }
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            covers += singles
+            missing = missing.filter { it !in covers }
+        }
+        // 4) 仍缺失且知道专辑 id 的,查专辑图兜底(同专辑只查一次)
+        if (thorough && missing.isNotEmpty()) {
+            val albumOf = need.filter { it.songId in missing && it.albumId != null }
+                .associate { it.songId!! to it.albumId!! }
+            val sem = Semaphore(4)
+            val albumPics = coroutineScope {
+                albumOf.values.distinct().map { albumId ->
+                    async { sem.withPermit { albumId to albumCover(albumId) } }
+                }.awaitAll().mapNotNull { (a, pic) -> pic?.let { a to it } }.toMap()
+            }
+            for ((songId, albumId) in albumOf) {
+                albumPics[albumId]?.let { covers[songId] = it }
+            }
+        }
         if (covers.isEmpty()) return tracks
         return tracks.map { t ->
             val pic = t.songId?.let { covers[it] }
@@ -312,7 +425,77 @@ object JiehuiApi {
         }
     }
 
-    /** 播放/入歌单前补封面(对应 BiliApi.ensureMeta 的解灰版),失败原样返回 */
+    /** 网易云官方免登录 detail:ids=[1,2] 批量,返回 歌曲id->album.picUrl;失败返回空 */
+    private suspend fun neteaseDetailCovers(ids: List<Long>): Map<Long, String> {
+        if (ids.isEmpty()) return emptyMap()
+        val out = mutableMapOf<Long, String>()
+        for (chunk in ids.chunked(50)) {
+            val joined = chunk.joinToString(",")
+            val res = runCatching {
+                getJson(
+                    "https://music.163.com/api/song/detail/?id=${chunk.first()}&ids=[$joined]",
+                    referer = "https://music.163.com/",
+                )
+            }.getOrNull() ?: continue
+            out += parseDetailCovers(res)
+        }
+        return out
+    }
+
+    /** 解灰站 detail 批量备选,分批 50;失败返回已拿到的部分 */
+    private suspend fun jiehuiDetailCovers(ids: List<Long>): Map<Long, String> {
+        if (ids.isEmpty()) return emptyMap()
+        val out = mutableMapOf<Long, String>()
+        for (chunk in ids.chunked(50)) {
+            val res = runCatching {
+                getJson("$BASE/song/detail?ids=${chunk.joinToString(",")}")
+            }.getOrNull() ?: continue
+            out += parseDetailCovers(res)
+        }
+        return out
+    }
+
+    /** detail 响应解析:songs[].album/al.picUrl(兼容两套字段名,空串不算) */
+    private fun parseDetailCovers(res: JsonElement): Map<Long, String> =
+        res.a("songs")?.items().orEmpty().mapNotNull { s ->
+            val id = s.l("id") ?: return@mapNotNull null
+            val album = s.o("album") ?: s.o("al")
+            val pic = album?.s("picUrl")?.takeIf { it.isNotBlank() }
+                ?: album?.s("blurPicUrl")?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            id to pic
+        }.toMap()
+
+    /** 专辑封面兜底:网易云官方 /api/album/<id> 优先,解灰站 /album 备选;失败返回 null */
+    private suspend fun albumCover(albumId: Long): String? {
+        val res = runCatching {
+            getJsonPreferNetease("$NETEASE/api/album/$albumId", "$BASE/album?id=$albumId")
+        }.getOrNull() ?: return null
+        val album = res.o("album") ?: return null
+        return album.s("picUrl")?.takeIf { it.isNotBlank() }
+            ?: album.s("blurPicUrl")?.takeIf { it.isNotBlank() }
+    }
+
+    /** 专辑列表缺封面时按专辑 id 逐个补(限并发 4,最多补一页),失败原样返回 */
+    private suspend fun fillAlbumCovers(albums: List<JiehuiAlbum>): List<JiehuiAlbum> {
+        val need = albums.filter { it.cover.isNullOrBlank() }.take(30)
+        if (need.isEmpty()) return albums
+        val sem = Semaphore(4)
+        val pics = coroutineScope {
+            need.map { a -> async { sem.withPermit { a.id to albumCover(a.id) } } }
+                .awaitAll().mapNotNull { (id, pic) -> pic?.let { id to it } }.toMap()
+        }
+        if (pics.isEmpty()) return albums
+        return albums.map { a ->
+            val pic = pics[a.id]
+            if (a.cover.isNullOrBlank() && !pic.isNullOrBlank()) a.copy(cover = pic) else a
+        }
+    }
+
+    /**
+     * 播放/入歌单前补封面(对应 BiliApi.ensureMeta 的解灰版),失败原样返回。
+     * 已存歌单里 cover 为空的旧曲目也走这里懒补齐,不改存量数据格式。
+     */
     suspend fun ensureCover(track: Track): Track {
         if (!track.isJiehui || !track.cover.isNullOrBlank()) return track
         return fillCovers(listOf(track)).firstOrNull() ?: track
@@ -320,9 +503,21 @@ object JiehuiApi {
 
     /* ---------------- 歌词 ---------------- */
 
-    /** 解灰歌词:/lyric?id= 返回 lrc.lyric(LRC 时间轴文本),解析为歌词行;失败返回空 */
+    /**
+     * 歌词:网易云官方 /api/song/lyric 优先,解灰站 /lyric 备选;
+     * 返回 lrc.lyric(LRC 时间轴文本),解析为歌词行;失败返回空。
+     * 官方无歌词(code=200 但 lrc 为空)时也回退解灰站再试一次。
+     */
     suspend fun getLyrics(songId: Long): List<LyricLine> {
-        val res = runCatching { getJson("$BASE/lyric?id=$songId") }.getOrNull() ?: return emptyList()
+        val res = runCatching {
+            getJsonPreferNetease(
+                "$NETEASE/api/song/lyric?id=$songId&lv=-1&kv=-1&tv=-1",
+                "$BASE/lyric?id=$songId",
+                validate = { r ->
+                    (r.l("code") ?: -1L) == 200L && !r.o("lrc")?.s("lyric").isNullOrBlank()
+                },
+            )
+        }.getOrNull() ?: return emptyList()
         val lrc = res.o("lrc")?.s("lyric") ?: res.s("lrc") ?: return emptyList()
         val tag = Regex("""\[(\d+):(\d+(?:\.\d+)?)]""")
         val raw = mutableListOf<Pair<Long, String>>()

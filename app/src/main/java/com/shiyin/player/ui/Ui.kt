@@ -166,9 +166,12 @@ fun ShiyinApp() {
                 composable("player") {
                     FullPlayer(nav)
                 }
+                composable("lyrics") {
+                    FullLyrics(nav)
+                }
             }
 
-            if (route != "player") {
+            if (route != "player" && route != "lyrics") {
                 // 点 tab:切换内容页,并把二级页(歌单详情/UP主详情)弹回主界面
                 val selectTab: (Int) -> Unit = { target ->
                     currentTab = target

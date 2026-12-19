@@ -206,6 +206,10 @@ object PlayerBus {
             val q = AppStore.queue.value
             val existing = q.tracks.indexOfFirst { it.key == t.key }
             if (existing >= 0) {
+                // 队列里旧条目没封面、刚补到了:回写队列,播放页大封面随之更新
+                if (q.tracks[existing].cover.isNullOrBlank() && !t.cover.isNullOrBlank()) {
+                    syncStore(q.tracks.mapIndexed { i, old -> if (i == existing) t else old }, q.index)
+                }
                 c.seekTo(existing, 0)
                 c.prepare()
                 c.play()
