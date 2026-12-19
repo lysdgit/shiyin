@@ -72,6 +72,7 @@ import com.shiyin.player.jiehui.JiehuiApi
 import com.shiyin.player.player.PlayerBus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /* ================= 迷你播放条 ================= */
 
@@ -531,20 +532,77 @@ private fun OptionDialog(
 
 @Composable
 private fun SleepDialog(onDismiss: () -> Unit) {
-    val active = PlayerBus.sleepUntil.value != null
+    val until = PlayerBus.sleepUntil.value
+    val active = until != null
+    // 已有定时时滑杆停在剩余分钟数(向上取整到 5 分钟刻度),否则默认 30 分钟
+    var minutes by remember {
+        val remain = until?.let { ((it - System.currentTimeMillis()) / 60_000L).toInt() + 1 }
+        val init = ((remain ?: 30).coerceIn(5, 180) + 4) / 5 * 5
+        mutableFloatStateOf(init.toFloat())
+    }
+    val selected = minutes.roundToInt()
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("睡眠定时") },
         text = {
             Column {
-                listOf(15, 30, 60, 90).forEach { m ->
-                    TextButton(
-                        onClick = {
-                            PlayerBus.setSleepTimer(m)
-                            onDismiss()
-                        },
+                // 当前所选分钟数
+                Text(
+                    "$selected 分钟",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.fillMaxWidth(),
+                    textAlign = TextAlign.Center,
+                )
+                if (selected >= 60) {
+                    Text(
+                        "约 ${selected / 60} 小时" + if (selected % 60 > 0) " ${selected % 60} 分钟" else "",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("$m 分钟") }
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                // 带刻度的滑杆:5~180 分钟,每 5 分钟一刻度
+                Slider(
+                    value = minutes,
+                    onValueChange = { minutes = it },
+                    valueRange = 5f..180f,
+                    steps = (180 - 5) / 5 - 1,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                // 刻度标签
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    listOf(5, 30, 60, 90, 120, 180).forEach { m ->
+                        Text(
+                            "$m",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (m == selected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                // 常用快捷档:点选同步滑杆位置
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    listOf(15, 30, 60, 90).forEach { m ->
+                        TextButton(onClick = { minutes = m.toFloat() }) {
+                            Text(
+                                "$m 分钟",
+                                color = if (m == selected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = if (m == selected) FontWeight.Bold else FontWeight.Normal,
+                            )
+                        }
+                    }
                 }
                 if (active) {
                     TextButton(
@@ -557,7 +615,12 @@ private fun SleepDialog(onDismiss: () -> Unit) {
                 }
             }
         },
-        confirmButton = {},
+        confirmButton = {
+            TextButton(onClick = {
+                PlayerBus.setSleepTimer(selected)
+                onDismiss()
+            }) { Text(if (active) "修改定时" else "开启定时") }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
 }
