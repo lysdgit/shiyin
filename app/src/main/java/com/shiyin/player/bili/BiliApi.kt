@@ -208,9 +208,18 @@ object BiliApi {
         AppStore.saveSettings()
     }
 
+    /** buvid + 登录 Cookie 合并(登录可选,未登录只有 buvid,行为与旧版一致) */
     private fun cookieHeader(): String {
         val s = AppStore.settings.value
-        return "buvid3=${s.buvid3 ?: ""};buvid4=${s.buvid4 ?: ""}"
+        val buvid = "buvid3=${s.buvid3 ?: ""};buvid4=${s.buvid4 ?: ""}"
+        val login = BiliAuth.cookieHeader()
+        return if (login.isBlank()) buvid else "$buvid; $login"
+    }
+
+    /** 只带登录 Cookie(不带 buvid):playurl 等带 buvid 会 412 的接口用 */
+    private fun withLogin(headers: Map<String, String>): Map<String, String> {
+        val login = BiliAuth.cookieHeader()
+        return if (login.isBlank()) headers else headers + ("cookie" to login)
     }
 
     /* ---------------- 搜索 ---------------- */
@@ -312,7 +321,7 @@ object BiliApi {
 
     private suspend fun getWbiKeys(): Pair<String, String> {
         if (wbiKeys != null && wbiKeyDate == LocalDate.now().toString()) return wbiKeys!!
-        val res = getBili("https://api.bilibili.com/x/web-interface/nav", mapOf("user-agent" to UA))
+        val res = getBili("https://api.bilibili.com/x/web-interface/nav", withLogin(mapOf("user-agent" to UA)))
         val w = res.o("data")?.o("wbi_img") ?: throw IOException("获取 wbi 密钥失败")
         val img = w.s("img_url")?.split("/")?.lastOrNull()?.split(".")?.firstOrNull() ?: ""
         val sub = w.s("sub_url")?.split("/")?.lastOrNull()?.split(".")?.firstOrNull() ?: ""
@@ -380,7 +389,7 @@ object BiliApi {
         return formatArcSearch(res.o("data")!!, page, ps)
     }
 
-    /** wbi 签名接口一页;withCookie=false 时不带 buvid(访客 cookie 有时反而触发未登录限制) */
+    /** wbi 签名接口一页;withCookie=false 时不带 buvid(访客 cookie 有时反而触发未登录限制),登录 Cookie 始终带 */
     private suspend fun arcSearchWbi(mid: Long, page: Int, ps: Int, withCookie: Boolean): UserVideosResult {
         val keys = getWbiKeys()
         val params = mapOf(
@@ -409,6 +418,7 @@ object BiliApi {
             "referer" to "https://space.bilibili.com/$mid/video",
         )
         if (withCookie) headers["cookie"] = cookieHeader()
+        else BiliAuth.cookieHeader().takeIf { it.isNotBlank() }?.let { headers["cookie"] = it }
         val res = getBili("https://api.bilibili.com/x/space/wbi/arc/search?$qs", headers)
         return formatArcSearch(res.o("data") ?: JsonObject(emptyMap()), page, ps)
     }
@@ -461,9 +471,14 @@ object BiliApi {
         }
         val err = lastErr ?: IOException("获取作品失败")
         if (err is BiliException && (err.code == -101 || (err.message ?: "").contains("未登录"))) {
+            if (BiliAuth.isLoggedIn) BiliAuth.markExpired()
             throw BiliException(
                 err.code,
-                "B站未登录限制:投稿列表翻到深页需要登录态,拾音暂未提供B站登录,已加载的作品可正常播放",
+                if (BiliAuth.expired.value) {
+                    "B站登录已过期:投稿列表翻到深页需要登录态,可到设置页重新扫码登录,已加载的作品可正常播放"
+                } else {
+                    "B站未登录限制:投稿列表翻到深页需要登录态,可到设置页扫码登录(可选),已加载的作品可正常播放"
+                },
             )
         }
         throw err
@@ -478,7 +493,7 @@ object BiliApi {
         val qs = if (!bvid.isNullOrBlank()) "bvid=${encodeParam(bvid)}" else "aid=${aid ?: 0}"
         val res = getBili(
             "https://api.bilibili.com/x/web-interface/view?$qs",
-            mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/"),
+            withLogin(mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/")),
         )
         val d = res.o("data") ?: throw IOException("获取视频信息失败")
         val pages = d.a("pages")?.items().orEmpty().mapIndexed { idx, pg ->
@@ -507,7 +522,7 @@ object BiliApi {
     /* ---------------- 音源解析 ---------------- */
 
     /**
-     * playurl 解析 DASH 音频流。注意:不能带 buvid cookie,否则 412 风控。
+     * playurl 解析 DASH 音频流。注意:不能带 buvid cookie,否则 412 风控;登录 Cookie 可带(解锁更高码率)。
      * CDN 直链有时效,缓存 20 分钟;force = true 跳过缓存(403 重试用)。
      */
     private val audioMutex = Mutex()
@@ -518,7 +533,7 @@ object BiliApi {
             if (!force) (cacheGet(key) as? AudioSrc)?.let { return@withLock it }
             val res = getBili(
                 "https://api.bilibili.com/x/player/playurl?bvid=${encodeParam(bvid)}&cid=$cid&fnval=16",
-                mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/"),
+                withLogin(mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/")),
             )
             val d = res.o("data") ?: throw IOException("解析音源失败")
             var url: String? = null
@@ -578,7 +593,7 @@ object BiliApi {
                 try {
                     val r = getJson(
                         "https://api.bilibili.com/x/v3/fav/resource/list?media_id=$mediaId&platform=web&ps=$ps&pn=$pn",
-                        mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/"),
+                        withLogin(mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/")),
                     )
                     val code = r.i("code") ?: -1
                     if (code != 0) throw BiliException(code, r.s("message") ?: "")
@@ -634,7 +649,8 @@ object BiliApi {
      * 先 x/player/v2 取字幕列表,失败再 wbi 签名版 x/player/wbi/v2;
      * 优先 AI 中文字幕(ai-zh),其次人工中文,再次任意 AI 字幕;
      * subtitle_url 指向 JSON(body:[{from,to,content}],秒)。
-     * 无字幕/接口被拦时返回空列表,UI 隐藏歌词区即可。
+     * 带登录 Cookie 时可拿到 AI 字幕(ai-zh,未登录时 B站通常不下发);
+     * 无字幕/接口被拦时返回空列表,UI 给一句轻提示即可,不催登录。
      */
     suspend fun getSubtitles(track: Track): List<LyricLine> {
         if (track.isJiehui) return emptyList()
@@ -665,8 +681,15 @@ object BiliApi {
             return res.o("data")?.o("subtitle")?.a("subtitles")?.items().orEmpty()
         }
 
-        val subs = runCatching { subtitleList(false) }.getOrDefault(emptyList())
-            .ifEmpty { runCatching { subtitleList(true) }.getOrDefault(emptyList()) }
+        suspend fun tryList(wbi: Boolean): List<JsonElement> = try {
+            subtitleList(wbi)
+        } catch (e: BiliException) {
+            if (e.code == -101 && BiliAuth.isLoggedIn) BiliAuth.markExpired()
+            emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val subs = tryList(false).ifEmpty { tryList(true) }
         val pick = subs.firstOrNull { (it.s("lan") ?: "").startsWith("ai-zh") }
             ?: subs.firstOrNull { (it.s("lan") ?: "").startsWith("zh") }
             ?: subs.firstOrNull { (it.s("lan") ?: "").startsWith("ai-") }

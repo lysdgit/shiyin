@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -32,21 +33,30 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.shiyin.player.R
+import coil3.compose.AsyncImage
+import com.shiyin.player.bili.BiliAuth
+import com.shiyin.player.bili.QrPollResult
 import com.shiyin.player.data.AppStore
 import kotlinx.serialization.json.Json
 import com.shiyin.player.util.CrashLog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** 设置 Tab:主题切换(深色/浅色)+ 玻璃参数调节,均即时生效 */
@@ -94,6 +104,14 @@ fun SettingsTab() {
                 }
             }
         }
+    }
+
+    var showBiliLogin by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (BiliAuth.isLoggedIn) BiliAuth.refreshProfile()
+    }
+    if (showBiliLogin) {
+        BiliLoginDialog(onDismiss = { showBiliLogin = false })
     }
 
     Column(
@@ -149,6 +167,63 @@ fun SettingsTab() {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        // Bilibili 登录(可选:登录后 AI 字幕可用、UP主深页/收藏夹更稳;不登录功能照常)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(16.dp)
+        ) {
+            Text("Bilibili 登录", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(12.dp))
+            val account = BiliAuth.account.value
+            when {
+                BiliAuth.isLoggedIn && account != null -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        AsyncImage(
+                            model = account.face,
+                            contentDescription = null,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(account.name.ifBlank { "已登录" }, style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "UID ${account.mid}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        OutlinedButton(onClick = { BiliAuth.logout() }) { Text("退出登录") }
+                    }
+                }
+                BiliAuth.expired.value -> {
+                    Text(
+                        "登录已过期,重新扫码后 AI 字幕等功能恢复;不登录也能正常使用",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = { showBiliLogin = true }) { Text("重新扫码登录") }
+                }
+                else -> {
+                    Text(
+                        "未登录也能正常使用。扫码登录后可获取 AI 字幕,UP主投稿翻深页、收藏夹更稳",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = { showBiliLogin = true }) { Text("扫码登录") }
+                }
+            }
         }
 
         Spacer(Modifier.height(16.dp))
@@ -531,3 +606,125 @@ private fun ThemeOption(label: String, value: String, current: String, modifier:
         )
     }
 }
+
+/** Bilibili 扫码登录弹窗:展示二维码并轮询,过期可刷新,成功自动关闭 */
+@Composable
+private fun BiliLoginDialog(onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var qrUrl by remember { mutableStateOf<String?>(null) }
+    var qrKey by remember { mutableStateOf<String?>(null) }
+    var status by remember { mutableStateOf("正在获取二维码…") }
+    var expired by remember { mutableStateOf(false) }
+    var refreshTick by remember { mutableStateOf(0) }
+
+    LaunchedEffect(refreshTick) {
+        expired = false
+        status = "正在获取二维码…"
+        qrUrl = null
+        qrKey = null
+        val qr = runCatching { BiliAuth.generateQr() }.getOrElse {
+            status = it.message ?: "获取二维码失败,请重试"
+            expired = true
+            return@LaunchedEffect
+        }
+        qrUrl = qr.url
+        qrKey = qr.key
+        status = "用哔哩哔哩 App 扫码登录"
+        while (true) {
+            delay(2000)
+            when (val r = BiliAuth.pollQr(qr.key)) {
+                QrPollResult.Waiting -> Unit
+                QrPollResult.Scanned -> status = "已扫码,请在手机上确认登录"
+                QrPollResult.Expired -> {
+                    status = "二维码已过期"
+                    expired = true
+                    break
+                }
+                QrPollResult.Success -> {
+                    android.widget.Toast.makeText(
+                        ctx,
+                        "登录成功:${BiliAuth.account.value?.name ?: ""}",
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                    onDismiss()
+                    break
+                }
+                is QrPollResult.Failed -> {
+                    status = r.message
+                    expired = true
+                    break
+                }
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("扫码登录 Bilibili") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                val bitmap = remember(qrUrl) { qrUrl?.let { makeQrBitmap(it, 640) } }
+                if (bitmap != null) {
+                    androidx.compose.foundation.Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = "登录二维码",
+                        modifier = Modifier
+                            .size(220.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.White)
+                            .padding(10.dp),
+                    )
+                } else {
+                    Box(
+                        Modifier
+                            .size(220.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center,
+                    ) { Text("…") }
+                }
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    status,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "登录态只保存在本机,不登录也能正常使用",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            if (expired) {
+                Button(onClick = { refreshTick++ }) { Text("刷新二维码") }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+/** 用 zxing 把登录链接生成二维码 Bitmap(黑白,留边距) */
+private fun makeQrBitmap(content: String, size: Int): android.graphics.Bitmap? = runCatching {
+    val hints = mapOf(
+        com.google.zxing.EncodeHintType.CHARACTER_SET to "UTF-8",
+        com.google.zxing.EncodeHintType.MARGIN to 1,
+    )
+    val matrix = com.google.zxing.qrcode.QRCodeWriter().encode(
+        content, com.google.zxing.BarcodeFormat.QR_CODE, size, size, hints,
+    )
+    val bmp = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+    for (x in 0 until size) {
+        for (y in 0 until size) {
+            bmp.setPixel(x, y, if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+        }
+    }
+    bmp
+}.getOrNull()

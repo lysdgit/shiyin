@@ -65,6 +65,7 @@ import androidx.navigation.NavHostController
 import coil3.compose.AsyncImage
 import com.shiyin.player.R
 import com.shiyin.player.bili.BiliApi
+import com.shiyin.player.bili.BiliAuth
 import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.Track
@@ -300,7 +301,11 @@ fun FullPlayer(nav: NavHostController) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         lyrics.isEmpty() -> Text(
-                            if (track?.isJiehui == true) "这首歌没有歌词" else "这个视频没有CC字幕",
+                            when {
+                                track?.isJiehui == true -> "这首歌没有歌词"
+                                BiliAuth.isLoggedIn -> "这个视频没有CC字幕"
+                                else -> "没有CC字幕,登录B站后可获取AI字幕(设置页扫码)"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
