@@ -82,6 +82,7 @@ import com.shiyin.player.data.Track
 import com.shiyin.player.player.LyricsStore
 import com.shiyin.player.player.PlayerBus
 import com.shiyin.player.util.Downloader
+import com.shiyin.player.util.httpsImageUrl
 import android.widget.Toast
 import androidx.compose.material3.LinearProgressIndicator
 import kotlinx.coroutines.CancellationException
@@ -241,7 +242,7 @@ fun FullPlayer(nav: NavHostController) {
                 contentAlignment = Alignment.Center,
             ) {
                 AsyncImage(
-                    model = track?.cover,
+                    model = httpsImageUrl(track?.cover),
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
@@ -573,7 +574,7 @@ fun FullLyrics(nav: NavHostController) {
     val overlayColor = MaterialTheme.colorScheme.background
     var coverLuminance by remember(track?.cover) { mutableStateOf<Float?>(null) }
     LaunchedEffect(track?.cover) {
-        val url = track?.cover?.replaceFirst("http://", "https://") ?: return@LaunchedEffect
+        val url = httpsImageUrl(track?.cover) ?: return@LaunchedEffect
         coverLuminance = runCatching {
             val result = SingletonImageLoader.get(context).execute(
                 ImageRequest.Builder(context).data(url).size(48).build()
@@ -670,7 +671,7 @@ listState.animateScrollToItem(maxOf(0, currentLyric - 3))
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         // 背景:封面放大模糊 + 主题色渐变罩层(沉浸感,不动玻璃设置)
         AsyncImage(
-            model = track?.cover,
+            model = httpsImageUrl(track?.cover),
             contentDescription = null,
             modifier = Modifier.fillMaxSize().blur(60.dp),
             contentScale = ContentScale.Crop,

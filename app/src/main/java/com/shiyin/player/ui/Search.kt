@@ -65,6 +65,7 @@ import com.shiyin.player.jiehui.JiehuiAlbum
 import com.shiyin.player.jiehui.JiehuiApi
 import com.shiyin.player.jiehui.JiehuiArtist
 import com.shiyin.player.player.PlayerBus
+import com.shiyin.player.util.httpsImageUrl
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -591,7 +592,7 @@ fun Avatar(url: String?, size: Dp) {
             .background(MaterialTheme.colorScheme.surfaceVariant)
     ) {
         AsyncImage(
-            model = url,
+            model = httpsImageUrl(url),
             contentDescription = null,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop,

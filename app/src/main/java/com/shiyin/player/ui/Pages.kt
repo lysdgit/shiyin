@@ -58,6 +58,7 @@ import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.Track
 import com.shiyin.player.data.Galbum
 import com.shiyin.player.player.PlayerBus
+import com.shiyin.player.util.httpsImageUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
@@ -134,7 +135,7 @@ fun PlaylistsTab(nav: NavHostController) {
                                 .background(MaterialTheme.colorScheme.surfaceVariant)
                         ) {
                             AsyncImage(
-                                model = g.cover,
+                                model = httpsImageUrl(g.cover),
                                 contentDescription = null,
                                 modifier = Modifier.fillMaxSize(),
                                 contentScale = ContentScale.Crop,
@@ -297,7 +298,7 @@ fun GalbumPage(nav: NavHostController, id: String) {
                     .background(MaterialTheme.colorScheme.surfaceVariant)
             ) {
                 AsyncImage(
-                    model = g.cover,
+                    model = httpsImageUrl(g.cover),
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
@@ -626,7 +627,7 @@ fun JiehuiAlbumRow(album: com.shiyin.player.jiehui.JiehuiAlbum, onClick: () -> U
                 .background(MaterialTheme.colorScheme.surfaceVariant)
         ) {
             AsyncImage(
-                model = album.cover,
+                model = httpsImageUrl(album.cover),
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
@@ -755,7 +756,7 @@ fun JiehuiAlbumPage(nav: NavHostController, albumId: Long) {
                     .background(MaterialTheme.colorScheme.surfaceVariant)
             ) {
                 AsyncImage(
-                    model = album?.cover,
+                    model = httpsImageUrl(album?.cover),
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,

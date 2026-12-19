@@ -89,6 +89,7 @@ import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.Track
 import com.shiyin.player.player.PlayerBus
+import com.shiyin.player.util.httpsImageUrl
 
 /** 内容列表需要避让的底栏实测高度(玻璃栏渲染后写回,页面列表读它加 contentPadding) */
 object BottomBarMetrics {
@@ -568,8 +569,8 @@ fun Cover(url: String?, size: Dp, radius: Int = 6) {
             modifier = Modifier.size(size * 0.45f),
         )
         AsyncImage(
-            // http 明文封面升级 https:Android 禁 cleartext,网易云 detail 图是 http 会被拦
-            model = url?.let { if (it.startsWith("http://")) "https://" + it.removePrefix("http://") else it },
+            // http 明文封面统一升级 https(见 util/ImageUrl.kt)
+            model = httpsImageUrl(url),
             contentDescription = null,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop,

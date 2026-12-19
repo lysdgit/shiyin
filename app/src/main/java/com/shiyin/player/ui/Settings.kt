@@ -59,6 +59,7 @@ import com.shiyin.player.data.Galbum
 import com.shiyin.player.player.PlayerBus
 import kotlinx.serialization.json.Json
 import com.shiyin.player.util.CrashLog
+import com.shiyin.player.util.httpsImageUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -190,7 +191,7 @@ fun SettingsTab() {
                 BiliAuth.isLoggedIn && account != null -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         AsyncImage(
-                            model = account.face,
+                            model = httpsImageUrl(account.face),
                             contentDescription = null,
                             modifier = Modifier
                                 .size(44.dp)

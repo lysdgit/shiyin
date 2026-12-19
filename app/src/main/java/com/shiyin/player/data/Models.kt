@@ -45,6 +45,20 @@ data class Track(
 /** 一行歌词/字幕(毫秒时间轴,B站CC字幕与解灰歌词共用) */
 data class LyricLine(val fromMs: Long, val toMs: Long, val text: String)
 
+/** 歌词/字幕质量:FULL=首选来源完整结果;DEGRADED=降级来源(短 TTL,到期重试升级);EMPTY=无结果(负缓存) */
+enum class LyricQuality { FULL, DEGRADED, EMPTY }
+
+/** 带来源/质量的歌词结果,供 LyricsStore 决定缓存 TTL,降级结果不能永久缓存 */
+data class LyricResult(
+    val lines: List<LyricLine>,
+    val quality: LyricQuality,
+    val source: String,
+) {
+    companion object {
+        val EMPTY = LyricResult(emptyList(), LyricQuality.EMPTY, "none")
+    }
+}
+
 /** 歌单 */
 @Serializable
 data class Galbum(
