@@ -46,6 +46,7 @@ import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -125,7 +126,9 @@ fun ShiyinApp() {
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            val backdrop = rememberLayerBackdrop()
+            // 路由/tab 变化时重建 backdrop:捕获层只建一次的话,进二级页/播放页再返回后
+            // 不会失效重录,底栏会采样到旧页背景(或未重绘的透明层),看起来没更新
+            val backdrop = key(route, currentTab) { rememberLayerBackdrop() }
             NavHost(
                 nav,
                 startDestination = "main",
@@ -275,6 +278,12 @@ private fun GlassBottomBar(
                             recoil.animateTo(0f, spring(dampingRatio = s.damp, stiffness = s.stiff))
                         }
                     },
+                )
+                // 半透明主题底色兜底:backdrop 万一没刷出来(透明)时文字仍可读;
+                // 正常时被毛玻璃采样覆盖,不影响观感,也不改用户的不透明度设置
+                .background(
+                    color = (if (dark) Color(0xFF181818) else Color(0xFFFBFBFB)).copy(alpha = 0.30f),
+                    shape = RoundedCornerShape(28.dp),
                 )
                 .drawBackdrop(
                     backdrop = backdrop,
