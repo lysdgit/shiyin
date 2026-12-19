@@ -504,6 +504,7 @@ fun Avatar(url: String?, size: Dp) {
 fun PasteDialog() {
     var text by remember { mutableStateOf("") }
     var running by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
 
@@ -530,7 +531,7 @@ fun PasteDialog() {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.height(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("解析中…", style = MaterialTheme.typography.bodySmall)
+                        Text(progress ?: "解析中…", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -540,9 +541,12 @@ fun PasteDialog() {
                 enabled = text.isNotBlank() && !running,
                 onClick = {
                     running = true
+                    progress = null
                     scope.launch {
                         try {
-                            val r = BiliApi.parseText(text)
+                            val r = BiliApi.parseText(text) { loaded, total ->
+                                progress = if (total > 0) "收藏夹加载中 $loaded/$total…" else "收藏夹加载中 $loaded…"
+                            }
                             val sb = StringBuilder()
                             if (r.items.isNotEmpty()) {
                                 PlayerBus.addTracks(r.items)
@@ -571,6 +575,7 @@ fun PasteDialog() {
                             ).show()
                         } finally {
                             running = false
+                            progress = null
                         }
                     }
                 },

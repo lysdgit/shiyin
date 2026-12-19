@@ -2,6 +2,7 @@ package com.shiyin.player.jiehui
 
 import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.bili.SearchResult
+import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.Track
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -126,6 +127,31 @@ object JiehuiApi {
     suspend fun ensureCover(track: Track): Track {
         if (!track.isJiehui || !track.cover.isNullOrBlank()) return track
         return fillCovers(listOf(track)).firstOrNull() ?: track
+    }
+
+    /* ---------------- 歌词 ---------------- */
+
+    /** 解灰歌词:/lyric?id= 返回 lrc.lyric(LRC 时间轴文本),解析为歌词行;失败返回空 */
+    suspend fun getLyrics(songId: Long): List<LyricLine> {
+        val res = runCatching { getJson("$BASE/lyric?id=$songId") }.getOrNull() ?: return emptyList()
+        val lrc = res.o("lrc")?.s("lyric") ?: res.s("lrc") ?: return emptyList()
+        val tag = Regex("""\[(\d+):(\d+(?:\.\d+)?)]""")
+        val raw = mutableListOf<Pair<Long, String>>()
+        for (line in lrc.lineSequence()) {
+            val tags = tag.findAll(line).toList()
+            if (tags.isEmpty()) continue
+            val text = line.replace(tag, "").trim()
+            if (text.isEmpty()) continue
+            for (m in tags) {
+                val ms = m.groupValues[1].toLong() * 60_000 +
+                    (m.groupValues[2].toDouble() * 1000).toLong()
+                raw.add(ms to text)
+            }
+        }
+        val sorted = raw.sortedBy { it.first }
+        return sorted.mapIndexed { i, (ms, text) ->
+            LyricLine(ms, sorted.getOrNull(i + 1)?.first ?: (ms + 5000), text)
+        }
     }
 
     /* ---------------- 取链 ---------------- */

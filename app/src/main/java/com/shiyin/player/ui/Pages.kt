@@ -391,6 +391,7 @@ fun UserPage(nav: NavHostController, mid: Long) {
     var isEnd by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var total by remember { mutableStateOf(0) }
 
     fun load(pageNo: Int) {
         if (loading) return
@@ -399,8 +400,11 @@ fun UserPage(nav: NavHostController, mid: Long) {
             error = null
             try {
                 val r = BiliApi.getUserVideos(mid, pageNo)
-                works.addAll(r.items)
-                isEnd = r.isEnd
+                // 接口切换/重试时可能重叠返回,按 key 去重
+                val known = works.map { it.key }.toHashSet()
+                works.addAll(r.items.filter { known.add(it.key) })
+                total = r.count
+                isEnd = r.isEnd || (total > 0 && works.size >= total)
                 page = pageNo
             } catch (e: Exception) {
                 error = e.message ?: "获取作品失败"
@@ -506,12 +510,23 @@ fun UserPage(nav: NavHostController, mid: Long) {
                 ) {
                     when {
                         error != null -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(error ?: "", color = MaterialTheme.colorScheme.error)
-                            TextButton(onClick = { load(1) }) { Text("重试") }
+                            Text(
+                                (error ?: "") + if (works.isNotEmpty()) "(已加载 ${works.size}${if (total > 0) "/$total" else ""} 个)" else "",
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            // 重试下一页而不是第一页,避免重复追加
+                            TextButton(onClick = { load(page + 1) }) { Text("重试加载更多") }
                         }
                         loading -> CircularProgressIndicator(Modifier.height(24.dp))
-                        !isEnd -> TextButton(onClick = { load(page + 1) }) { Text("加载更多") }
-                        else -> Text("没有更多了", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+                        !isEnd -> TextButton(onClick = { load(page + 1) }) {
+                            Text("加载更多(已加载 ${works.size}${if (total > 0) "/$total" else ""})")
+                        }
+                        else -> Text(
+                            "没有更多了(共 ${works.size} 个)",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
                     }
                 }
             }
