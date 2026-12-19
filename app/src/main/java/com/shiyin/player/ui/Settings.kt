@@ -654,6 +654,9 @@ private fun MyFavFoldersSection() {
                     android.widget.Toast.makeText(ctx, "这个收藏夹没有可播放的视频", android.widget.Toast.LENGTH_SHORT).show()
                 } else if (play) {
                     PlayerBus.playAll(fav.items)
+                    fav.partialNote?.let {
+                        android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show()
+                    }
                 } else {
                     AppStore.upsertGalbum(
                         Galbum(
@@ -664,7 +667,15 @@ private fun MyFavFoldersSection() {
                             tracks = fav.items.toMutableList(),
                         )
                     )
-                    android.widget.Toast.makeText(ctx, "已存为歌单(${fav.items.size}首)", android.widget.Toast.LENGTH_SHORT).show()
+                    android.widget.Toast.makeText(
+                        ctx,
+                        fav.partialNote ?: "已存为歌单(${fav.items.size}首)",
+                        if (fav.partialNote != null) {
+                            android.widget.Toast.LENGTH_LONG
+                        } else {
+                            android.widget.Toast.LENGTH_SHORT
+                        },
+                    ).show()
                 }
             }.onFailure {
                 android.widget.Toast.makeText(ctx, it.message ?: "收藏夹加载失败", android.widget.Toast.LENGTH_SHORT).show()

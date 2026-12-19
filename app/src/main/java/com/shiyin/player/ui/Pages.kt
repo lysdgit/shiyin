@@ -393,23 +393,59 @@ fun UserPage(nav: NavHostController, mid: Long) {
     var error by remember { mutableStateOf<String?>(null) }
     var total by remember { mutableStateOf(0) }
 
+    var busyAction by remember { mutableStateOf<String?>(null) }
+
+    /** 拉一页,成功返回 true;失败把 error 设好并返回 false(已加载部分保留) */
+    suspend fun loadPage(pageNo: Int): Boolean {
+        loading = true
+        error = null
+        return try {
+            val r = BiliApi.getUserVideos(mid, pageNo)
+            // 接口切换/重试时可能重叠返回,按 key 去重
+            val known = works.map { it.key }.toHashSet()
+            works.addAll(r.items.filter { known.add(it.key) })
+            total = r.count
+            isEnd = r.isEnd || (total > 0 && works.size >= total)
+            page = pageNo
+            true
+        } catch (e: Exception) {
+            error = e.message ?: "获取作品失败"
+            false
+        } finally {
+            loading = false
+        }
+    }
+
     fun load(pageNo: Int) {
-        if (loading) return
+        if (loading || busyAction != null) return
+        scope.launch { loadPage(pageNo) }
+    }
+
+    /**
+     * 播放全部/存为歌单前自动把剩余分页全部拉完(带进度),不用手动滚动加载。
+     * 中途被未登录/风控拦下时停在已加载部分并提示一次,已加载的照常播放/存入;
+     * 登录后深页可正常全量。
+     */
+    fun loadAllThen(action: String, block: () -> Unit) {
+        if (busyAction != null) return
         scope.launch {
-            loading = true
-            error = null
-            try {
-                val r = BiliApi.getUserVideos(mid, pageNo)
-                // 接口切换/重试时可能重叠返回,按 key 去重
-                val known = works.map { it.key }.toHashSet()
-                works.addAll(r.items.filter { known.add(it.key) })
-                total = r.count
-                isEnd = r.isEnd || (total > 0 && works.size >= total)
-                page = pageNo
-            } catch (e: Exception) {
-                error = e.message ?: "获取作品失败"
-            } finally {
-                loading = false
+            busyAction = action
+            var stopped: String? = null
+            while (!isEnd) {
+                if (!loadPage(page + 1)) {
+                    stopped = error
+                    break
+                }
+                if (total > 0 && works.size >= total) break
+            }
+            busyAction = null
+            if (works.isNotEmpty()) block()
+            if (stopped != null) {
+                android.widget.Toast.makeText(
+                    ctx,
+                    "只加载了前 ${works.size} 个:$stopped",
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
             }
         }
     }
@@ -455,32 +491,51 @@ fun UserPage(nav: NavHostController, mid: Long) {
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
                 Button(
-                    onClick = { if (works.isNotEmpty()) PlayerBus.playAll(works) },
+                    onClick = { loadAllThen("play") { PlayerBus.playAll(works.toList()) } },
+                    enabled = busyAction == null,
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(painterResource(R.drawable.ic_play), contentDescription = null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("播放全部")
+                    Text(
+                        if (busyAction == "play") {
+                            "加载中 ${works.size}${if (total > 0) "/$total" else ""}…"
+                        } else {
+                            "播放全部"
+                        }
+                    )
                 }
                 Spacer(Modifier.width(8.dp))
                 Button(
                     onClick = {
-                        if (works.isEmpty()) return@Button
-                        val g = Galbum(
-                            id = "u$mid",
-                            title = "${user.name}的作品",
-                            author = user.name,
-                            cover = works.firstOrNull { !it.cover.isNullOrBlank() }?.cover,
-                            tracks = works.toMutableList(),
-                        )
-                        AppStore.upsertGalbum(g)
-                        android.widget.Toast.makeText(ctx, "已存为歌单", android.widget.Toast.LENGTH_SHORT).show()
+                        loadAllThen("save") {
+                            val g = Galbum(
+                                id = "u$mid",
+                                title = "${user.name}的作品",
+                                author = user.name,
+                                cover = works.firstOrNull { !it.cover.isNullOrBlank() }?.cover,
+                                tracks = works.toMutableList(),
+                            )
+                            AppStore.upsertGalbum(g)
+                            android.widget.Toast.makeText(
+                                ctx,
+                                "已存为歌单(${works.size}首)",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     },
+                    enabled = busyAction == null,
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(painterResource(R.drawable.ic_folder), contentDescription = null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("存为歌单")
+                    Text(
+                        if (busyAction == "save") {
+                            "加载中 ${works.size}${if (total > 0) "/$total" else ""}…"
+                        } else {
+                            "存为歌单"
+                        }
+                    )
                 }
             }
         }

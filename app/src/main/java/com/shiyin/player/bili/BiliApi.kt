@@ -54,10 +54,18 @@ data class VideoInfo(
 )
 data class AudioSrc(val url: String, val kind: String, val bandwidth: Long)
 data class UserVideosResult(val items: List<Track>, val count: Int, val isEnd: Boolean)
-data class FavList(val title: String, val author: String, val cover: String?, val items: List<Track>)
+data class FavList(
+    val title: String,
+    val author: String,
+    val cover: String?,
+    val items: List<Track>,
+    val total: Int = 0,
+    /** 未全量拉完时的说明(未登录/过期/中途失败),已拉到的部分仍可存为歌单 */
+    val partialNote: String? = null,
+)
 /** 自己创建的收藏夹(登录后「我的收藏夹」列表用) */
 data class FavFolder(val id: Long, val title: String, val cover: String?, val mediaCount: Int)
-data class ParseResult(val items: List<Track>, val collections: List<Galbum>, val errors: List<String>)
+data class ParseResult(val items: List<Track>, val collections: List<Galbum>, val errors: List<String>, val notes: List<String> = emptyList())
 
 private data class VideoRef(val bvid: String? = null, val aid: Long? = null, val explicitP: Int? = null)
 
@@ -615,7 +623,24 @@ object BiliApi {
         var author = ""
         var cover: String? = null
         var total = 0
+        var partialNote: String? = null
         val ps = 20
+
+        fun isAuthErr(e: Exception?): Boolean {
+            val be = e as? BiliException ?: return false
+            return be.code == -101 || (be.message ?: "").contains("未登录") ||
+                (be.message ?: "").contains("请先登录")
+        }
+
+        fun authNote(loaded: Int): String {
+            if (BiliAuth.isLoggedIn) BiliAuth.markExpired()
+            return if (BiliAuth.expired.value) {
+                "B站登录已过期,只加载了前 $loaded 首,到设置页重新扫码登录后可加载全部"
+            } else {
+                "未登录只能加载前 $loaded 首,到设置页扫码登录后可加载全部(含私密收藏夹)"
+            }
+        }
+
         for (pn in 1..100) {
             var res: JsonElement? = null
             var lastErr: Exception? = null
@@ -631,12 +656,33 @@ object BiliApi {
                     break
                 } catch (e: Exception) {
                     lastErr = e
+                    // 未登录/过期重试也没用,立即停,避免反复请求报错
+                    if (isAuthErr(e)) break
                     if (attempt == 0) delay(600)
                 }
             }
             if (res == null) {
-                if (pn == 1) throw lastErr ?: IOException("收藏夹加载失败")
-                break // 后续页实在拉不到就保留已加载部分,不整单失败
+                if (pn == 1) {
+                    if (isAuthErr(lastErr)) {
+                        if (BiliAuth.isLoggedIn) BiliAuth.markExpired()
+                        throw BiliException(
+                            -101,
+                            if (BiliAuth.expired.value) {
+                                "B站登录已过期,这个收藏夹需要登录才能查看,到设置页重新扫码登录后再试"
+                            } else {
+                                "这个收藏夹需要登录才能查看(私密收藏夹或未登录限制),到设置页扫码登录后再试"
+                            },
+                        )
+                    }
+                    throw lastErr ?: IOException("收藏夹加载失败")
+                }
+                // 后续页拉不到:保留已加载部分可存为歌单,只提示一次,不整单失败
+                partialNote = if (isAuthErr(lastErr)) {
+                    authNote(items.size)
+                } else {
+                    "收藏夹只加载了前 ${items.size} 首(后续分页失败:${lastErr?.message ?: "未知错误"}),已加载部分可正常使用"
+                }
+                break
             }
             val d = res.o("data")
             if (pn == 1) {
@@ -669,7 +715,7 @@ object BiliApi {
             if (total > 0 && pn * ps >= total) break
             delay(120) // 页间间隔,避免连翻 50 页触发风控
         }
-        return FavList(title, author, cover, items)
+        return FavList(title, author, cover, items, total, partialNote)
     }
 
     /* ---------------- CC 字幕(歌词) ---------------- */
@@ -810,6 +856,7 @@ object BiliApi {
 
         // 收藏夹 → 组装为歌单(collections),不混入单曲队列
         val collections = mutableListOf<Galbum>()
+        val notes = mutableListOf<String>()
         for (favId in favIds) {
             try {
                 val fav = fetchFavList(favId, onProgress)
@@ -826,6 +873,7 @@ object BiliApi {
                         tracks = fav.items.toMutableList(),
                     )
                 )
+                fav.partialNote?.let { notes.add(it) }
             } catch (e: Exception) {
                 errors.add("收藏夹 $favId: ${e.message}")
             }
@@ -908,7 +956,7 @@ object BiliApi {
             }
         }
 
-        return ParseResult(items, collections, errors)
+        return ParseResult(items, collections, errors, notes)
     }
 
     /**
