@@ -122,6 +122,71 @@ fun SettingsTab() {
             )
         }
 
+        // 音源(Bilibili / 解灰网站,搜索按所选音源走;歌单/队列/历史共用)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(16.dp)
+        ) {
+            Text("音源", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth()) {
+                ChoiceOption("Bilibili", s.source == "bilibili", Modifier.weight(1f)) {
+                    AppStore.settings.value = AppStore.settings.value.copy(source = "bilibili")
+                    AppStore.saveSettings()
+                }
+                Spacer(Modifier.width(12.dp))
+                ChoiceOption("解灰网站", s.source == "jiehui", Modifier.weight(1f)) {
+                    AppStore.settings.value = AppStore.settings.value.copy(source = "jiehui")
+                    AppStore.saveSettings()
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "切换后到「搜索」页重新搜索即可;已加入歌单/队列的歌曲不受影响,两种来源可混排",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        // 音质(与播放页音质共用同一设置;解灰按 128K/192K/320K/无损取链,B站无损取最高码率)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(16.dp)
+        ) {
+            Text("音质", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth()) {
+                listOf(
+                    "128K" to "low",
+                    "192K" to "standard",
+                    "320K" to "high",
+                    "无损" to "lossless",
+                ).forEachIndexed { i, (label, value) ->
+                    if (i > 0) Spacer(Modifier.width(8.dp))
+                    ChoiceOption(label, s.quality == value, Modifier.weight(1f)) {
+                        AppStore.settings.value = AppStore.settings.value.copy(quality = value)
+                        AppStore.saveSettings()
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "默认 320K;切换后下一首或重新播放时生效",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
         // 主题
         Column(
             Modifier
@@ -396,6 +461,37 @@ fun SettingsTab() {
                 }
             }
         }
+    }
+}
+
+/** 设置页单选小卡(音源 / 音质共用) */
+@Composable
+private fun ChoiceOption(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.10f) else Color.Transparent)
+            .border(
+                width = 1.dp,
+                color = if (selected) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                shape = RoundedCornerShape(12.dp),
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+        )
     }
 }
 

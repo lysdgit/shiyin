@@ -350,6 +350,7 @@ fun FullPlayer(nav: NavHostController) {
                             when (AppStore.settings.value.quality) {
                                 "low" -> "流畅"
                                 "standard" -> "标准"
+                                "lossless" -> "无损"
                                 else -> "高音质"
                             },
                             color = MaterialTheme.colorScheme.onSurface,
@@ -381,16 +382,18 @@ fun FullPlayer(nav: NavHostController) {
         "sleep" -> SleepDialog(onDismiss = { dialog = null })
         "quality" -> OptionDialog(
             title = "音质",
-            options = listOf("流畅" to 0f, "标准" to 1f, "高音质" to 2f),
+            options = listOf("流畅" to 0f, "标准" to 1f, "高音质" to 2f, "无损" to 3f),
             currentLabel = when (AppStore.settings.value.quality) {
                 "low" -> "流畅"
                 "standard" -> "标准"
+                "lossless" -> "无损"
                 else -> "高音质"
             },
             onSelect = { value ->
                 val q2 = when (value) {
                     0f -> "low"
                     1f -> "standard"
+                    3f -> "lossless"
                     else -> "high"
                 }
                 PlayerBus.setQuality(q2)
@@ -613,7 +616,7 @@ fun AddToSheet(track: Track) {
                     enabled = newName.isNotBlank(),
                     onClick = {
                         scope.launch {
-                            val t = BiliApi.ensureMeta(track)
+                            val t = PlayerBus.ensureMeta(track)
                             val g = com.shiyin.player.data.Galbum(
                                 id = "c" + System.currentTimeMillis(),
                                 title = newName.trim(),
@@ -638,7 +641,7 @@ fun AddToSheet(track: Track) {
                             .fillMaxWidth()
                             .clickable(enabled = !joined) {
                                 scope.launch {
-                                    val t = BiliApi.ensureMeta(track)
+                                    val t = PlayerBus.ensureMeta(track)
                                     val ok = AppStore.addTrackTo(g, t)
                                     android.widget.Toast.makeText(
                                         ctx,

@@ -181,7 +181,7 @@ fun HistoryTab() {
 
 @Composable
 private fun HistoryRow(e: HistoryEntry, isLatest: Boolean = false) {
-    val canReplay = e.bvid != null || e.aid != null
+    val canReplay = e.bvid != null || e.aid != null || (e.source == "jiehui" && e.songId != null)
 
     Row(
         Modifier
@@ -230,6 +230,8 @@ private fun HistoryRow(e: HistoryEntry, isLatest: Boolean = false) {
             IconButton(onClick = {
                 PlayerBus.playTrack(
                     com.shiyin.player.data.Track(
+                        source = e.source,
+                        songId = e.songId,
                         bvid = e.bvid,
                         aid = e.aid,
                         p = e.p,

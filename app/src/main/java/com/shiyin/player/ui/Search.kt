@@ -35,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -59,6 +60,7 @@ import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.bili.BiliUser
 import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.Track
+import com.shiyin.player.jiehui.JiehuiApi
 import com.shiyin.player.player.PlayerBus
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -79,6 +81,7 @@ object SearchState {
     var loading by mutableStateOf(false)
     var searched by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
+    var sourceUsed by mutableStateOf("bilibili") // 当前结果所属音源,切换音源时清空
 
     val keyword: String get() = query.text.trim()
 
@@ -97,6 +100,17 @@ object SearchState {
 fun SearchPage(nav: NavHostController) {
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
+    val source = AppStore.settings.value.source // bilibili / jiehui(设置页切换)
+    val isJiehui = source == "jiehui"
+
+    // 音源切换后旧结果作废(保留关键词,重新点搜索即可)
+    LaunchedEffect(source) {
+        if (SearchState.sourceUsed != source) {
+            SearchState.reset()
+            SearchState.type = "video"
+            SearchState.sourceUsed = source
+        }
+    }
 
     fun loadPage(pageNo: Int, fresh: Boolean) {
         val kw = SearchState.keyword
@@ -105,7 +119,13 @@ fun SearchPage(nav: NavHostController) {
             SearchState.loading = true
             SearchState.error = null
             try {
-                if (SearchState.type == "video") {
+                if (isJiehui) {
+                    val r = JiehuiApi.search(kw)
+                    SearchState.videos.clear()
+                    SearchState.videos.addAll(r.items)
+                    SearchState.numResults = r.numResults
+                    SearchState.isEnd = r.isEnd
+                } else if (SearchState.type == "video") {
                     val r = BiliApi.searchVideos(kw, pageNo)
                     if (fresh) SearchState.videos.clear()
                     SearchState.videos.addAll(r.items)
@@ -138,7 +158,7 @@ fun SearchPage(nav: NavHostController) {
     /** 行 ▶ 智能分流:多P → 聚合歌单并打开;单P → 直接播放(网页版 expandToGalbum 语义) */
     fun onRowPlay(track: Track) {
         scope.launch {
-            val t = BiliApi.ensureMeta(track)
+            val t = PlayerBus.ensureMeta(track)
             if (t.pagesCount > 1 && t.pages != null && !t.bvid.isNullOrBlank()) {
                 AppStore.upsertGalbum(AppStore.multiPGalbumOf(t))
                 nav.navigate("galbum/${t.bvid}")
@@ -150,7 +170,7 @@ fun SearchPage(nav: NavHostController) {
 
     fun onRowAddTo(track: Track) {
         scope.launch {
-            val t = BiliApi.ensureMeta(track)
+            val t = PlayerBus.ensureMeta(track)
             if (t.pagesCount > 1 && t.pages != null) {
                 AppStore.upsertGalbum(AppStore.multiPGalbumOf(t))
                 android.widget.Toast.makeText(ctx, "已存为歌单", android.widget.Toast.LENGTH_SHORT).show()
@@ -162,6 +182,10 @@ fun SearchPage(nav: NavHostController) {
 
     /** 搜索页播放全部:多P条目展开为分P曲目 */
     fun playAllLoaded() {
+        if (isJiehui) {
+            if (SearchState.videos.isNotEmpty()) PlayerBus.playAll(SearchState.videos.toList())
+            return
+        }
         scope.launch {
             val sem = Semaphore(3)
             val list = coroutineScope {
@@ -205,7 +229,7 @@ fun SearchPage(nav: NavHostController) {
                 value = SearchState.query,
                 onValueChange = { SearchState.query = it },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text("搜索 B 站视频 / UP主", style = MaterialTheme.typography.bodyMedium) },
+                placeholder = { Text(if (isJiehui) "搜索歌曲 / 歌手(解灰)" else "搜索 B 站视频 / UP主", style = MaterialTheme.typography.bodyMedium) },
                 singleLine = true,
                 shape = RoundedCornerShape(24.dp),
                 colors = TextFieldDefaults.colors(
@@ -222,8 +246,10 @@ fun SearchPage(nav: NavHostController) {
                     }
                 },
             )
-            IconButton(onClick = { PlayerBus.showPaste.value = true }) {
-                Icon(painterResource(R.drawable.ic_queue), contentDescription = "粘贴解析")
+            if (!isJiehui) {
+                IconButton(onClick = { PlayerBus.showPaste.value = true }) {
+                    Icon(painterResource(R.drawable.ic_queue), contentDescription = "粘贴解析")
+                }
             }
         }
         // 类型切换 + 计数 + 播放全部
@@ -241,10 +267,11 @@ fun SearchPage(nav: NavHostController) {
                         if (SearchState.searched) doSearch()
                     }
                 },
-                label = { Text("视频") },
+                label = { Text(if (isJiehui) "歌曲" else "视频") },
             )
-            Spacer(Modifier.width(8.dp))
-            FilterChip(
+            if (!isJiehui) {
+                Spacer(Modifier.width(8.dp))
+                FilterChip(
                 selected = SearchState.type == "user",
                 onClick = {
                     if (SearchState.type != "user") {
@@ -253,7 +280,8 @@ fun SearchPage(nav: NavHostController) {
                     }
                 },
                 label = { Text("UP主") },
-            )
+                )
+            }
             Spacer(Modifier.weight(1f))
             if (SearchState.searched && SearchState.type == "video" && SearchState.videos.isNotEmpty()) {
                 TextButton(onClick = { playAllLoaded() }) {
@@ -320,25 +348,27 @@ fun SearchPage(nav: NavHostController) {
                         }
                         Spacer(Modifier.height(16.dp))
                         Text(
-                            "搜一搜 B 站视频或 UP主",
+                            if (isJiehui) "搜一搜歌曲或歌手" else "搜一搜 B 站视频或 UP主",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "也可以粘贴 BV 号、视频链接或收藏夹链接,直接解析播放",
+                            if (isJiehui) "解灰音源:灰色/VIP 歌曲自动换源播放" else "也可以粘贴 BV 号、视频链接或收藏夹链接,直接解析播放",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Spacer(Modifier.height(20.dp))
-                        Button(onClick = { PlayerBus.showPaste.value = true }) {
+                        if (!isJiehui) {
+                            Spacer(Modifier.height(20.dp))
+                            Button(onClick = { PlayerBus.showPaste.value = true }) {
                             Icon(
                                 painterResource(R.drawable.ic_queue),
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp),
                             )
-                            Spacer(Modifier.width(8.dp))
-                            Text("粘贴解析")
+                                Spacer(Modifier.width(8.dp))
+                                Text("粘贴解析")
+                            }
                         }
                     }
                 }
