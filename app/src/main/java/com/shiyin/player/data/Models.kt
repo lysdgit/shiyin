@@ -26,6 +26,7 @@ data class Track(
     val pages: List<PageRef>? = null,
     val play: Long = 0,
     val pubdate: Long = 0,
+    val albumId: Long? = null, // 解灰专辑 id(旧 JSON 无此字段),封面兜底查专辑图用
 ) {
     val isJiehui: Boolean
         get() = source == "jiehui"
