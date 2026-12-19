@@ -60,6 +60,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.draw.blur
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.foundation.border
 import androidx.navigation.NavHostController
 import coil3.compose.AsyncImage
@@ -148,7 +151,6 @@ fun FullPlayer(nav: NavHostController) {
     var showLyrics by remember { mutableStateOf(AppStore.settings.value.showLyrics) }
     var lyrics by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
     var lyricsLoading by remember { mutableStateOf(false) }
-    val lyricsState = rememberLazyListState()
 
     LaunchedEffect(track?.key, showLyrics) {
         lyrics = emptyList()
@@ -170,11 +172,6 @@ fun FullPlayer(nav: NavHostController) {
             if (lyrics[i].fromMs <= position) idx = i else break
         }
         idx
-    }
-    LaunchedEffect(currentLyric, showLyrics) {
-        if (showLyrics && currentLyric >= 0) {
-            runCatching { lyricsState.animateScrollToItem(maxOf(0, currentLyric - 2)) }
-        }
     }
 
     LaunchedEffect(Unit) {
@@ -288,50 +285,34 @@ fun FullPlayer(nav: NavHostController) {
             )
             if (showLyrics) {
                 Spacer(Modifier.height(8.dp))
+                // 一行当前歌词预览,点开进全屏歌词页(Apple Music/Spotify 式)
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .height(148.dp),
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { nav.navigate("lyrics") }
+                        .padding(horizontal = 12.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    when {
-                        lyricsLoading -> Text(
-                            "歌词加载中…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        lyrics.isEmpty() -> Text(
-                            when {
+                    Text(
+                        when {
+                            lyricsLoading -> "歌词加载中…"
+                            lyrics.isEmpty() -> when {
                                 track?.isJiehui == true -> "这首歌没有歌词"
                                 BiliAuth.isLoggedIn -> "这个视频没有CC字幕"
                                 else -> "没有CC字幕,登录B站后可获取AI字幕(设置页扫码)"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        else -> LazyColumn(
-                            state = lyricsState,
-                            modifier = Modifier.fillMaxSize(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            itemsIndexed(lyrics) { i, line ->
-                                val active = i == currentLyric
-                                Text(
-                                    line.text,
-                                    style = if (active) MaterialTheme.typography.bodyLarge
-                                    else MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (active) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { PlayerBus.seekTo(line.fromMs) }
-                                        .padding(vertical = 4.dp, horizontal = 8.dp),
-                                )
                             }
-                        }
-                    }
+                            currentLyric >= 0 -> lyrics[currentLyric].text
+                            else -> lyrics.first().text
+                        },
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -443,9 +424,10 @@ fun FullPlayer(nav: NavHostController) {
                         )
                     }
                     TextButton(onClick = {
-                        showLyrics = !showLyrics
-                        AppStore.settings.value = AppStore.settings.value.copy(showLyrics = showLyrics)
+                        showLyrics = true
+                        AppStore.settings.value = AppStore.settings.value.copy(showLyrics = true)
                         AppStore.saveSettings()
+                        nav.navigate("lyrics")
                     }) {
                         Text(
                             "歌词",
@@ -497,6 +479,239 @@ fun FullPlayer(nav: NavHostController) {
             },
             onDismiss = { dialog = null },
         )
+    }
+}
+
+
+/* ================= 全屏歌词页(Apple Music / Spotify 式) ================= */
+
+@Composable
+fun FullLyrics(nav: NavHostController) {
+    val q = AppStore.queue.value
+    val track = q.tracks.getOrNull(q.index)
+    val playing = PlayerBus.isPlaying.value
+    val dark = isDarkTheme()
+
+    var position by remember { mutableStateOf(0L) }
+    var duration by remember { mutableStateOf(0L) }
+    var dragging by remember { mutableStateOf(false) }
+    var dragPos by remember { mutableFloatStateOf(0f) }
+    var lyrics by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
+    var lyricsLoading by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    // 手动滑动后暂停自动滚动几秒,避免和用户抢滚动(Spotify 式)
+    var autoScrollPausedUntil by remember { mutableStateOf(0L) }
+
+    LaunchedEffect(track?.key) {
+        lyrics = emptyList()
+        val t = track
+        if (t != null) {
+            lyricsLoading = true
+            lyrics = runCatching {
+                if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
+                else BiliApi.getSubtitles(t)
+            }.getOrDefault(emptyList())
+            lyricsLoading = false
+            autoScrollPausedUntil = 0L
+            runCatching { listState.scrollToItem(0) }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            val c = PlayerBus.controller
+            if (c != null && !dragging) {
+                position = c.currentPosition
+                duration = c.duration.coerceAtLeast(0)
+            }
+            delay(300)
+        }
+    }
+
+    // 用户拖动列表(isScrollInProgress 且非程序滚动)时,暂停自动滚动 4 秒
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (scrolling) autoScrollPausedUntil = System.currentTimeMillis() + 4000
+        }
+    }
+
+    val currentLyric = if (lyrics.isEmpty()) -1 else {
+        var idx = -1
+        for (i in lyrics.indices) {
+            if (lyrics[i].fromMs <= position) idx = i else break
+        }
+        idx
+    }
+    LaunchedEffect(currentLyric) {
+        if (currentLyric >= 0 && System.currentTimeMillis() >= autoScrollPausedUntil) {
+            // 当前行滚到列表上部约 1/3 处,上下都有上下文
+            runCatching {
+listState.animateScrollToItem(maxOf(0, currentLyric - 3))
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        // 背景:封面放大模糊 + 主题色渐变罩层(沉浸感,不动玻璃设置)
+        AsyncImage(
+            model = track?.cover,
+            contentDescription = null,
+            modifier = Modifier.fillMaxSize().blur(60.dp),
+            contentScale = ContentScale.Crop,
+        )
+        Box(
+            Modifier.fillMaxSize().background(
+                Brush.verticalGradient(
+                    listOf(
+                        MaterialTheme.colorScheme.background.copy(alpha = if (dark) 0.55f else 0.65f),
+                        MaterialTheme.colorScheme.background.copy(alpha = if (dark) 0.88f else 0.92f),
+                    )
+                )
+            )
+        )
+        Column(
+            Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = 24.dp),
+        ) {
+            // 顶栏:收起 + 小封面/歌名/歌手
+            Row(
+                Modifier.fillMaxWidth().height(64.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = { nav.popBackStack() }, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        painterResource(R.drawable.ic_back),
+                        contentDescription = "收起歌词",
+                        modifier = Modifier.graphicsLayer(rotationZ = -90f).size(20.dp),
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                Cover(track?.cover, 44.dp, radius = 8)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        track?.title ?: "未在播放",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        track?.author ?: "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            // 歌词主体
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                when {
+                    lyricsLoading -> Text(
+                        "歌词加载中…",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    lyrics.isEmpty() -> Text(
+                        when {
+                            track == null -> "未在播放"
+                            track.isJiehui -> "这首歌没有歌词"
+                            BiliAuth.isLoggedIn -> "这个视频没有CC字幕"
+                            else -> "没有CC字幕\n登录B站后可获取AI字幕(设置页扫码)"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                    else -> LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 120.dp),
+                    ) {
+                        itemsIndexed(lyrics) { i, line ->
+                            val active = i == currentLyric
+                            val dist = if (currentLyric < 0) 3 else kotlin.math.abs(i - currentLyric)
+                            Text(
+                                line.text,
+                                fontSize = if (active) 28.sp else 22.sp,
+                                lineHeight = if (active) 38.sp else 32.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface.copy(
+                                    alpha = when {
+                                        active -> 1f
+                                        dist == 1 -> 0.55f
+                                        dist == 2 -> 0.38f
+                                        else -> 0.25f
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        PlayerBus.seekTo(line.fromMs)
+                                        autoScrollPausedUntil = 0L
+                                    }
+                                    .padding(vertical = 10.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            // 底部控制:进度 + 上一首/播放暂停/下一首
+            val sliderValue = if (dragging) dragPos else {
+                if (duration > 0) position.toFloat() / duration * 100f else 0f
+            }
+            Slider(
+                value = sliderValue.coerceIn(0f, 100f),
+                onValueChange = { dragging = true; dragPos = it },
+                onValueChangeFinished = {
+                    dragging = false
+                    PlayerBus.seekTo((dragPos / 100f * duration).toLong())
+                },
+                valueRange = 0f..100f,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(Modifier.fillMaxWidth()) {
+                Text(
+                    BiliApi.formatDuration((position / 1000).toInt()),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    BiliApi.formatDuration((duration / 1000).toInt()),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 12.dp, horizontal = 24.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                IconButton(onClick = { PlayerBus.prev() }) {
+                    Icon(painterResource(R.drawable.ic_prev), contentDescription = "上一首", modifier = Modifier.size(36.dp))
+                }
+                Box(
+                    Modifier
+                        .size(64.dp)
+                        .background(Pink.copy(alpha = 0.92f), CircleShape)
+                        .border(2.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                        .clickable { PlayerBus.togglePlay() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painterResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play),
+                        contentDescription = if (playing) "暂停" else "播放",
+                        tint = Color.White,
+                        modifier = Modifier.size(30.dp),
+                    )
+                }
+                IconButton(onClick = { PlayerBus.next() }) {
+                    Icon(painterResource(R.drawable.ic_next), contentDescription = "下一首", modifier = Modifier.size(36.dp))
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
     }
 }
 
