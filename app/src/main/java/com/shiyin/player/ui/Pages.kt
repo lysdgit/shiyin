@@ -591,9 +591,16 @@ fun UserPage(nav: NavHostController, mid: Long) {
 
 /* ================= 解灰专辑/歌手 ================= */
 
-private fun jiehuiYear(publishTime: Long): String =
-    if (publishTime > 0) java.text.SimpleDateFormat("yyyy", java.util.Locale.CHINA)
-        .format(java.util.Date(publishTime)) else ""
+/** 专辑发行日期:完整年月日(Asia/Shanghai);无数据不显示,只有年份数据只显示年份 */
+private fun jiehuiDate(publishTime: Long): String {
+    if (publishTime <= 0) return ""
+    if (publishTime in 1900..2100) return publishTime.toString() // 只有年份
+    // 接口为毫秒时间戳;若拿到秒级时间戳先换算,避免显示 1970 年假日期
+    val millis = if (publishTime < 100_000_000_000L) publishTime * 1000 else publishTime
+    return java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA).apply {
+        timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+    }.format(java.util.Date(millis))
+}
 
 /** 解灰专辑行(搜索结果/歌手专辑列表共用) */
 @Composable
@@ -633,7 +640,7 @@ fun JiehuiAlbumRow(album: com.shiyin.player.jiehui.JiehuiAlbum, onClick: () -> U
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            val meta = listOf(album.artist, jiehuiYear(album.publishTime),
+            val meta = listOf(album.artist, jiehuiDate(album.publishTime),
                 if (album.size > 0) "${album.size}首" else "")
                 .filter { it.isNotBlank() }.joinToString(" · ")
             if (meta.isNotBlank()) {
@@ -763,7 +770,7 @@ fun JiehuiAlbumPage(nav: NavHostController, albumId: Long) {
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val meta = listOf(album?.artist ?: "", jiehuiYear(album?.publishTime ?: 0L),
+                val meta = listOf(album?.artist ?: "", jiehuiDate(album?.publishTime ?: 0L),
                     if (tracks.isNotEmpty()) "${tracks.size}首" else "")
                     .filter { it.isNotBlank() }.joinToString(" · ")
                 if (meta.isNotBlank()) {
