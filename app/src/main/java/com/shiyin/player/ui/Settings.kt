@@ -50,9 +50,13 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.shiyin.player.R
 import coil3.compose.AsyncImage
+import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.bili.BiliAuth
+import com.shiyin.player.bili.FavFolder
 import com.shiyin.player.bili.QrPollResult
 import com.shiyin.player.data.AppStore
+import com.shiyin.player.data.Galbum
+import com.shiyin.player.player.PlayerBus
 import kotlinx.serialization.json.Json
 import com.shiyin.player.util.CrashLog
 import kotlinx.coroutines.Dispatchers
@@ -204,6 +208,7 @@ fun SettingsTab() {
                         }
                         OutlinedButton(onClick = { BiliAuth.logout() }) { Text("退出登录") }
                     }
+                    MyFavFoldersSection()
                 }
                 BiliAuth.expired.value -> {
                     Text(
@@ -604,6 +609,117 @@ private fun ThemeOption(label: String, value: String, current: String, modifier:
             style = MaterialTheme.typography.bodyMedium,
             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
         )
+    }
+}
+
+/**
+ * 我的收藏夹(仅登录后显示,未登录不出现、不催登录):
+ * 点开拉自己创建的收藏夹列表,每夹可播放全部/存为歌单
+ * (全量加载复用 BiliApi.fetchFavList,与粘贴收藏夹链接同一逻辑)。
+ */
+@Composable
+private fun MyFavFoldersSection() {
+    val scope = rememberCoroutineScope()
+    val ctx = LocalContext.current
+    var expanded by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(false) }
+    var folders by remember { mutableStateOf<List<FavFolder>?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busyId by remember { mutableStateOf<Long?>(null) }
+    var progress by remember { mutableStateOf("") }
+
+    fun loadFolders() {
+        if (loading) return
+        loading = true
+        error = null
+        scope.launch {
+            runCatching { BiliApi.fetchMyFavFolders() }
+                .onSuccess { folders = it }
+                .onFailure { error = it.message ?: "收藏夹加载失败" }
+            loading = false
+        }
+    }
+
+    fun openFolder(folder: FavFolder, play: Boolean) {
+        if (busyId != null) return
+        busyId = folder.id
+        progress = "加载中…"
+        scope.launch {
+            runCatching {
+                BiliApi.fetchFavList(folder.id.toString()) { loaded, total ->
+                    progress = if (total > 0) "加载中 $loaded/$total…" else "加载中 $loaded…"
+                }
+            }.onSuccess { fav ->
+                if (fav.items.isEmpty()) {
+                    android.widget.Toast.makeText(ctx, "这个收藏夹没有可播放的视频", android.widget.Toast.LENGTH_SHORT).show()
+                } else if (play) {
+                    PlayerBus.playAll(fav.items)
+                } else {
+                    AppStore.upsertGalbum(
+                        Galbum(
+                            id = "fav${folder.id}",
+                            title = fav.title,
+                            author = fav.author.ifBlank { "我的收藏夹" },
+                            cover = fav.cover ?: folder.cover,
+                            tracks = fav.items.toMutableList(),
+                        )
+                    )
+                    android.widget.Toast.makeText(ctx, "已存为歌单(${fav.items.size}首)", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure {
+                android.widget.Toast.makeText(ctx, it.message ?: "收藏夹加载失败", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            busyId = null
+            progress = ""
+        }
+    }
+
+    Spacer(Modifier.height(12.dp))
+    OutlinedButton(onClick = {
+        expanded = !expanded
+        if (expanded && folders == null) loadFolders()
+    }) { Text(if (expanded) "收起我的收藏夹" else "我的收藏夹") }
+
+    if (expanded) {
+        Spacer(Modifier.height(8.dp))
+        when {
+            loading -> Text("收藏夹加载中…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            error != null -> {
+                Text(error!!, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = { loadFolders() }) { Text("重试") }
+            }
+            folders.isNullOrEmpty() -> Text(
+                "还没有自己创建的收藏夹",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            else -> folders!!.forEach { folder ->
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AsyncImage(
+                        model = folder.cover,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(folder.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1)
+                        Text(
+                            if (busyId == folder.id) progress else "${folder.mediaCount}个视频",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = { openFolder(folder, play = true) }, enabled = busyId == null) { Text("播放全部") }
+                    TextButton(onClick = { openFolder(folder, play = false) }, enabled = busyId == null) { Text("存为歌单") }
+                }
+            }
+        }
     }
 }
 

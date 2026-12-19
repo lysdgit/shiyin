@@ -55,6 +55,8 @@ data class VideoInfo(
 data class AudioSrc(val url: String, val kind: String, val bandwidth: Long)
 data class UserVideosResult(val items: List<Track>, val count: Int, val isEnd: Boolean)
 data class FavList(val title: String, val author: String, val cover: String?, val items: List<Track>)
+/** 自己创建的收藏夹(登录后「我的收藏夹」列表用) */
+data class FavFolder(val id: Long, val title: String, val cover: String?, val mediaCount: Int)
 data class ParseResult(val items: List<Track>, val collections: List<Galbum>, val errors: List<String>)
 
 private data class VideoRef(val bvid: String? = null, val aid: Long? = null, val explicitP: Int? = null)
@@ -575,6 +577,34 @@ object BiliApi {
      * (安全上限 100 页=2000 条),单页失败重试一次,页间稍作间隔防风控;
      * onProgress(已加载数, 总数) 供 UI 显示进度。
      */
+    /**
+     * 自己创建的收藏夹列表(需登录;未登录返回空,不催登录)。
+     * x/v3/fav/folder/created/list-all?up_mid=<自己的 UID>,带登录 Cookie,
+     * 含私密收藏夹;点开后用 fetchFavList 全量加载。
+     */
+    suspend fun fetchMyFavFolders(): List<FavFolder> {
+        val mid = BiliAuth.account.value?.mid ?: return emptyList()
+        if (!BiliAuth.isLoggedIn) return emptyList()
+        val res = try {
+            getBili(
+                "https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=$mid",
+                withLogin(mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/")),
+            )
+        } catch (e: BiliException) {
+            if (e.code == -101) BiliAuth.markExpired()
+            throw e
+        }
+        return res.o("data")?.a("list")?.items().orEmpty().mapNotNull { f ->
+            val id = f.l("id") ?: return@mapNotNull null
+            FavFolder(
+                id = id,
+                title = decodeEntities(f.s("title")).ifBlank { "收藏夹 $id" },
+                cover = httpsUrl(f.s("cover")),
+                mediaCount = f.i("media_count") ?: 0,
+            )
+        }
+    }
+
     suspend fun fetchFavList(
         mediaId: String,
         onProgress: ((loaded: Int, total: Int) -> Unit)? = null,
