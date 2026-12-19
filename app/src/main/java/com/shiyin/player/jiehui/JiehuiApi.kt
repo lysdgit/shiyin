@@ -38,6 +38,14 @@ data class JiehuiArtist(
 data class JiehuiAlbumResult(val items: List<JiehuiAlbum>, val numResults: Int, val isEnd: Boolean)
 data class JiehuiArtistResult(val items: List<JiehuiArtist>, val numResults: Int, val isEnd: Boolean)
 
+/** 粘贴导入的网易云歌单 */
+data class JiehuiPlaylist(
+    val id: Long,
+    val name: String,
+    val cover: String?,
+    val tracks: List<Track>,
+)
+
 /**
  * 解灰网站音源(自建服务,网易云风格接口,无需登录):
  * 搜索 /cloudsearch(type 1单曲/10专辑/100歌手)、歌手专辑 /artist/album、
@@ -140,6 +148,82 @@ object JiehuiApi {
             tracks = tracks.map { if (it.cover.isNullOrBlank()) it.copy(cover = album.cover) else it }
         }
         return album to tracks
+    }
+
+    /* ---------------- 粘贴歌单导入(同网站搜索框粘贴歌单链接) ---------------- */
+
+    /**
+     * 从粘贴文本解析网易云歌单 id:完整链接(music.163.com/playlist?id=、
+     * #/playlist?id=)、163cn.tv 短链(跟随重定向取最终地址)、纯数字 id。
+     * 解析不到返回 null。
+     */
+    suspend fun parsePlaylistId(text: String): Long? {
+        val t = text.trim()
+        // 纯数字 id
+        if (t.matches(Regex("""\d{3,}"""))) return t.toLongOrNull()
+        extractPlaylistId(t)?.let { return it }
+        // 短链:请求后看重定向到的最终地址(OkHttp 默认跟随重定向)
+        val short = Regex("""https?://163cn\.tv/[A-Za-z0-9]+""").find(t)?.value
+            ?: Regex("""163cn\.tv/[A-Za-z0-9]+""").find(t)?.value?.let { "https://$it" }
+            ?: return null
+        val finalUrl = withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder().url(short).header("User-Agent", BiliApi.UA).build()
+                BiliApi.http.newCall(req).execute().use { it.request.url.toString() }
+            }.getOrNull()
+        } ?: return null
+        return extractPlaylistId(finalUrl)
+    }
+
+    private fun extractPlaylistId(text: String): Long? {
+        // playlist?id=123 / playlist/123 两种形态
+        Regex("""playlist[/?#&]id=(\d+)""").find(text)?.let { return it.groupValues[1].toLongOrNull() }
+        Regex("""playlist/(\d+)""").find(text)?.let { return it.groupValues[1].toLongOrNull() }
+        return null
+    }
+
+    /**
+     * 导入整个歌单:/playlist/detail?id= 返回 playlist{name,coverImgUrl,
+     * trackCount,tracks[]}(曲目含 ar/al/dt)。私密歌单服务端回 needCookie,
+     * 抛带准确说明的 IOException。大歌单分片格式化并回调进度,不卡 UI。
+     */
+    suspend fun importPlaylist(
+        text: String,
+        onProgress: (loaded: Int, total: Int) -> Unit = { _, _ -> },
+    ): JiehuiPlaylist {
+        val id = parsePlaylistId(text)
+            ?: throw IOException("没识别到歌单链接,请粘贴网易云歌单链接或歌单 ID")
+        onProgress(0, 0)
+        val res = getJson("$BASE/playlist/detail?id=$id")
+        if (res.s("needCookie") == "true") {
+            throw IOException("这是私密歌单,需要网易云登录态才能读取,拾音暂不支持填 Cookie,请改用公开歌单")
+        }
+        if ((res.l("code") ?: -1L) != 200L) {
+            throw IOException(res.s("msg") ?: "歌单加载失败,可能不存在或已被删除")
+        }
+        val pl = res.o("playlist") ?: throw IOException("歌单加载失败,可能不存在或已被删除")
+        val songs = pl.a("tracks")?.items().orEmpty()
+        val total = pl.l("trackCount")?.toInt() ?: songs.size
+        val cover = pl.s("coverImgUrl")
+        val tracks = mutableListOf<Track>()
+        // 分片格式化+让出主线程,几千首的大歌单也有进度、不卡 UI
+        for ((i, chunk) in songs.chunked(200).withIndex()) {
+            chunk.mapNotNullTo(tracks) { formatSong(it) }
+            onProgress(tracks.size, total)
+            if (i < songs.size / 200) kotlinx.coroutines.yield()
+        }
+        val filled = if (!cover.isNullOrBlank()) {
+            tracks.map { if (it.cover.isNullOrBlank()) it.copy(cover = cover) else it }
+        } else tracks
+        // 按歌曲 id 去重,保持歌单顺序
+        val deduped = filled.distinctBy { it.key }
+        if (deduped.isEmpty()) throw IOException("歌单里没有可导入的歌曲")
+        return JiehuiPlaylist(
+            id = id,
+            name = pl.s("name")?.takeIf { it.isNotBlank() } ?: "导入歌单",
+            cover = cover,
+            tracks = deduped,
+        )
     }
 
     private fun formatAlbum(v: JsonElement): JiehuiAlbum? {
