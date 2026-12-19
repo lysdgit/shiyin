@@ -88,6 +88,17 @@ object JiehuiApi {
     private fun encodeParam(v: String): String =
         URLEncoder.encode(v, "UTF-8").replace("+", "%20")
 
+    /**
+     * 封面 URL 统一升级 https:网易云官方 detail 返回的 album.picUrl 是
+     * http://p*.music.126.net 明文,Android 默认禁 cleartext,Coil 加载会被拦
+     * (专辑/歌手搜索图是 https 所以正常,单曲补齐图全挂就是这个原因)。
+     * music.126.net 支持 https,直接换协议即可。
+     */
+    private fun String?.https(): String? =
+        this?.takeIf { it.isNotBlank() }?.let {
+            if (it.startsWith("http://")) "https://" + it.removePrefix("http://") else it
+        }
+
     /* ---------------- 网易云官方优先、解灰站回退 ---------------- */
 
     private const val NETEASE = "https://music.163.com"
@@ -279,7 +290,7 @@ object JiehuiApi {
             ?: throw IOException("歌单加载失败,可能不存在或已被删除")
         val songs = pl.a("tracks")?.items().orEmpty()
         val total = pl.l("trackCount")?.toInt() ?: songs.size
-        val cover = pl.s("coverImgUrl")
+        val cover = pl.s("coverImgUrl").https()
         val tracks = mutableListOf<Track>()
         // 分片格式化+让出主线程,几千首的大歌单也有进度、不卡 UI
         for ((i, chunk) in songs.chunked(200).withIndex()) {
@@ -312,7 +323,7 @@ object JiehuiApi {
             id = id,
             name = v.s("name") ?: "",
             artist = artists.joinToString(" / ").ifBlank { v.o("artist")?.s("name") ?: "" },
-            cover = v.s("picUrl")?.takeIf { it.isNotBlank() } ?: v.s("blurPicUrl")?.takeIf { it.isNotBlank() },
+            cover = v.s("picUrl").https() ?: v.s("blurPicUrl").https(),
             publishTime = v.l("publishTime") ?: 0L,
             size = v.l("size")?.toInt() ?: 0,
         )
@@ -325,7 +336,7 @@ object JiehuiApi {
         return JiehuiArtist(
             id = id,
             name = v.s("name") ?: "",
-            avatar = v.s("img1v1Url") ?: v.s("picUrl"),
+            avatar = v.s("img1v1Url").https() ?: v.s("picUrl").https(),
             albumSize = v.l("albumSize")?.toInt() ?: 0,
             musicSize = v.l("musicSize")?.toInt() ?: 0,
             alias = alias.joinToString(" / "),
@@ -343,8 +354,7 @@ object JiehuiApi {
             songId = id,
             title = v.s("name") ?: "",
             author = artists.joinToString(" / "),
-            cover = album?.s("picUrl")?.takeIf { it.isNotBlank() }
-                ?: album?.s("blurPicUrl")?.takeIf { it.isNotBlank() },
+            cover = album?.s("picUrl").https() ?: album?.s("blurPicUrl").https(),
             albumId = album?.l("id")?.takeIf { it > 0 },
             duration = ((v.l("duration") ?: v.l("dt") ?: 0L) / 1000L).toInt(),
             pagesCount = 1,
@@ -467,8 +477,7 @@ object JiehuiApi {
         res.a("songs")?.items().orEmpty().mapNotNull { s ->
             val id = s.l("id") ?: return@mapNotNull null
             val album = s.o("album") ?: s.o("al")
-            val pic = album?.s("picUrl")?.takeIf { it.isNotBlank() }
-                ?: album?.s("blurPicUrl")?.takeIf { it.isNotBlank() }
+            val pic = album?.s("picUrl").https() ?: album?.s("blurPicUrl").https()
                 ?: return@mapNotNull null
             id to pic
         }.toMap()
@@ -479,8 +488,7 @@ object JiehuiApi {
             getJsonPreferNetease("$NETEASE/api/album/$albumId", "$BASE/album?id=$albumId")
         }.getOrNull() ?: return null
         val album = res.o("album") ?: return null
-        return album.s("picUrl")?.takeIf { it.isNotBlank() }
-            ?: album.s("blurPicUrl")?.takeIf { it.isNotBlank() }
+        return album.s("picUrl").https() ?: album.s("blurPicUrl").https()
     }
 
     /** 专辑列表缺封面时按专辑 id 逐个补(限并发 4,最多补一页),失败原样返回 */
@@ -504,7 +512,12 @@ object JiehuiApi {
      * 已存歌单里 cover 为空的旧曲目也走这里懒补齐,不改存量数据格式。
      */
     suspend fun ensureCover(track: Track): Track {
-        if (!track.isJiehui || !track.cover.isNullOrBlank()) return track
+        if (!track.isJiehui) return track
+        // 已存的 http 明文封面先升级 https,否则 Coil 被 cleartext 拦一直不显示
+        val upgraded = track.cover.https()
+        if (!upgraded.isNullOrBlank()) {
+            return if (upgraded == track.cover) track else track.copy(cover = upgraded)
+        }
         return fillCovers(listOf(track)).firstOrNull() ?: track
     }
 

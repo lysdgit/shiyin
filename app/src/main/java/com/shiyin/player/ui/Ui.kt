@@ -566,7 +566,8 @@ fun Cover(url: String?, size: Dp, radius: Int = 6) {
             modifier = Modifier.size(size * 0.45f),
         )
         AsyncImage(
-            model = url,
+            // http 明文封面升级 https:Android 禁 cleartext,网易云 detail 图是 http 会被拦
+            model = url?.let { if (it.startsWith("http://")) "https://" + it.removePrefix("http://") else it },
             contentDescription = null,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop,
