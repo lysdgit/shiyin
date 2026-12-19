@@ -15,9 +15,33 @@ import okhttp3.Request
 import java.io.IOException
 import java.net.URLEncoder
 
+/** 解灰专辑(专辑搜索/歌手专辑列表共用) */
+data class JiehuiAlbum(
+    val id: Long,
+    val name: String,
+    val artist: String,
+    val cover: String?,
+    val publishTime: Long, // 毫秒
+    val size: Int, // 曲数
+)
+
+/** 解灰歌手 */
+data class JiehuiArtist(
+    val id: Long,
+    val name: String,
+    val avatar: String?,
+    val albumSize: Int,
+    val musicSize: Int,
+    val alias: String,
+)
+
+data class JiehuiAlbumResult(val items: List<JiehuiAlbum>, val numResults: Int, val isEnd: Boolean)
+data class JiehuiArtistResult(val items: List<JiehuiArtist>, val numResults: Int, val isEnd: Boolean)
+
 /**
  * 解灰网站音源(自建服务,网易云风格接口,无需登录):
- * 搜索 /cloudsearch、封面 /song/detail、取链 /meting/?type=url(302 到音频流)。
+ * 搜索 /cloudsearch(type 1单曲/10专辑/100歌手)、歌手专辑 /artist/album、
+ * 专辑曲目 /album、封面 /song/detail、取链 /meting/?type=url(302 到音频流)。
  */
 object JiehuiApi {
 
@@ -66,18 +90,99 @@ object JiehuiApi {
         return SearchResult(tracks, total, isEnd = true)
     }
 
-    private fun formatSong(v: JsonElement): Track? {
+    /** 专辑搜索(type=10,和网站单曲/专辑切换一致),每页 30,offset 分页 */
+    suspend fun searchAlbums(keyword: String, page: Int): JiehuiAlbumResult {
+        val offset = (page - 1) * 30
+        val res = getJson("$BASE/cloudsearch?keywords=${encodeParam(keyword)}&type=10&limit=30&offset=$offset")
+        if ((res.l("code") ?: -1L) != 200L) throw IOException("解灰专辑搜索失败")
+        val result = res.o("result")
+        val albums = result?.a("albums")?.items().orEmpty().mapNotNull { formatAlbum(it) }
+        val total = result?.l("albumCount")?.toInt() ?: albums.size
+        val hasMore = result?.s("hasMore") == "true"
+        return JiehuiAlbumResult(albums, total, isEnd = !hasMore || albums.isEmpty())
+    }
+
+    /** 歌手搜索(type=100),每页 30,offset 分页 */
+    suspend fun searchArtists(keyword: String, page: Int): JiehuiArtistResult {
+        val offset = (page - 1) * 30
+        val res = getJson("$BASE/cloudsearch?keywords=${encodeParam(keyword)}&type=100&limit=30&offset=$offset")
+        if ((res.l("code") ?: -1L) != 200L) throw IOException("解灰歌手搜索失败")
+        val result = res.o("result")
+        val artists = result?.a("artists")?.items().orEmpty().mapNotNull { formatArtist(it) }
+        val total = result?.l("artistCount")?.toInt() ?: artists.size
+        val hasMore = result?.s("hasMore") == "true"
+        return JiehuiArtistResult(artists, total, isEnd = !hasMore || artists.isEmpty())
+    }
+
+    /** 歌手专辑列表:/artist/album?id=&limit=50,offset 分页,more 表示还有下一页 */
+    suspend fun artistAlbums(artistId: Long, page: Int): JiehuiAlbumResult {
+        val offset = (page - 1) * 50
+        val res = getJson("$BASE/artist/album?id=$artistId&limit=50&offset=$offset")
+        if ((res.l("code") ?: -1L) != 200L) throw IOException("获取歌手专辑失败")
+        val albums = res.a("hotAlbums")?.items().orEmpty().mapNotNull { formatAlbum(it) }
+        val total = res.o("artist")?.l("albumSize")?.toInt() ?: albums.size
+        val more = res.s("more") == "true"
+        return JiehuiAlbumResult(albums, total, isEnd = !more || albums.isEmpty())
+    }
+
+    /**
+     * 专辑曲目:/album?id= 返回 album + songs[](mp3Url 是占位不可播,
+     * 播放仍走 meting 取链)。返回专辑信息 to 曲目列表,封面用专辑图补齐。
+     */
+    suspend fun albumTracks(albumId: Long): Pair<JiehuiAlbum?, List<Track>> {
+        val res = getJson("$BASE/album?id=$albumId")
+        if ((res.l("code") ?: -1L) != 200L) throw IOException("获取专辑曲目失败")
+        val album = res.o("album")?.let { formatAlbum(it) }
+        val songs = res.a("songs")?.items().orEmpty()
+            .ifEmpty { res.o("album")?.a("songs")?.items().orEmpty() }
+        var tracks = songs.mapNotNull { formatSong(it) }
+        if (!album?.cover.isNullOrBlank()) {
+            tracks = tracks.map { if (it.cover.isNullOrBlank()) it.copy(cover = album.cover) else it }
+        }
+        return album to tracks
+    }
+
+    private fun formatAlbum(v: JsonElement): JiehuiAlbum? {
         val id = v.l("id") ?: return null
         val artists = v.a("artists")?.items().orEmpty()
             .mapNotNull { it.s("name")?.takeIf { n -> n.isNotBlank() } }
-        val album = v.o("album")
+        return JiehuiAlbum(
+            id = id,
+            name = v.s("name") ?: "",
+            artist = artists.joinToString(" / ").ifBlank { v.o("artist")?.s("name") ?: "" },
+            cover = v.s("picUrl") ?: v.s("blurPicUrl"),
+            publishTime = v.l("publishTime") ?: 0L,
+            size = v.l("size")?.toInt() ?: 0,
+        )
+    }
+
+    private fun formatArtist(v: JsonElement): JiehuiArtist? {
+        val id = v.l("id") ?: return null
+        val alias = (v.a("alias") ?: v.a("alia"))?.items().orEmpty()
+            .mapNotNull { (it as? JsonPrimitive)?.content?.takeIf { n -> n.isNotBlank() } }
+        return JiehuiArtist(
+            id = id,
+            name = v.s("name") ?: "",
+            avatar = v.s("img1v1Url") ?: v.s("picUrl"),
+            albumSize = v.l("albumSize")?.toInt() ?: 0,
+            musicSize = v.l("musicSize")?.toInt() ?: 0,
+            alias = alias.joinToString(" / "),
+        )
+    }
+
+    private fun formatSong(v: JsonElement): Track? {
+        val id = v.l("id") ?: return null
+        // 搜索结果用 artists/album/duration,专辑曲目等老接口可能用 ar/al/dt,都兼容
+        val artists = (v.a("artists") ?: v.a("ar"))?.items().orEmpty()
+            .mapNotNull { it.s("name")?.takeIf { n -> n.isNotBlank() } }
+        val album = v.o("album") ?: v.o("al")
         return Track(
             source = "jiehui",
             songId = id,
             title = v.s("name") ?: "",
             author = artists.joinToString(" / "),
             cover = album?.s("picUrl"),
-            duration = ((v.l("duration") ?: 0L) / 1000L).toInt(),
+            duration = ((v.l("duration") ?: v.l("dt") ?: 0L) / 1000L).toInt(),
             pagesCount = 1,
             pubdate = (album?.l("publishTime") ?: 0L) / 1000L,
         )

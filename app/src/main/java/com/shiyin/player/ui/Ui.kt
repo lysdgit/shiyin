@@ -152,6 +152,14 @@ fun ShiyinApp() {
                     val id = entry.arguments?.getString("id") ?: ""
                     GalbumPage(nav, id)
                 }
+                composable("jiehui-album/{id}") { entry ->
+                    val id = entry.arguments?.getString("id")?.toLongOrNull() ?: 0L
+                    JiehuiAlbumPage(nav, id)
+                }
+                composable("jiehui-artist/{id}") { entry ->
+                    val id = entry.arguments?.getString("id")?.toLongOrNull() ?: 0L
+                    JiehuiArtistPage(nav, id)
+                }
                 composable("player") {
                     FullPlayer(nav)
                 }

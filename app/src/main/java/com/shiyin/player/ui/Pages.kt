@@ -533,3 +533,357 @@ fun UserPage(nav: NavHostController, mid: Long) {
         }
     }
 }
+
+/* ================= 解灰专辑/歌手 ================= */
+
+private fun jiehuiYear(publishTime: Long): String =
+    if (publishTime > 0) java.text.SimpleDateFormat("yyyy", java.util.Locale.CHINA)
+        .format(java.util.Date(publishTime)) else ""
+
+/** 解灰专辑行(搜索结果/歌手专辑列表共用) */
+@Composable
+fun JiehuiAlbumRow(album: com.shiyin.player.jiehui.JiehuiAlbum, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .then(
+                if (AppStore.settings.value.listRowCard) Modifier
+                    .padding(horizontal = 12.dp, vertical = 5.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                else Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(52.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+        ) {
+            AsyncImage(
+                model = album.cover,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                album.name,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val meta = listOf(album.artist, jiehuiYear(album.publishTime),
+                if (album.size > 0) "${album.size}首" else "")
+                .filter { it.isNotBlank() }.joinToString(" · ")
+            if (meta.isNotBlank()) {
+                Text(
+                    meta,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Icon(
+            painterResource(R.drawable.ic_next),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** 解灰歌手行 */
+@Composable
+fun JiehuiArtistRow(artist: com.shiyin.player.jiehui.JiehuiArtist, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .then(
+                if (AppStore.settings.value.listRowCard) Modifier
+                    .padding(horizontal = 12.dp, vertical = 5.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                else Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(artist.avatar, 52.dp)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                artist.name,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val meta = listOf(
+                if (artist.albumSize > 0) "${artist.albumSize}张专辑" else "",
+                if (artist.musicSize > 0) "${artist.musicSize}首歌" else "",
+                artist.alias,
+            ).filter { it.isNotBlank() }.joinToString(" · ")
+            if (meta.isNotBlank()) {
+                Text(
+                    meta,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Icon(
+            painterResource(R.drawable.ic_next),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** 解灰专辑详情:曲目列表,可播放全部/存为歌单,单曲可加入队列/歌单 */
+@Composable
+fun JiehuiAlbumPage(nav: NavHostController, albumId: Long) {
+    val known = SearchState.albums.firstOrNull { it.id == albumId }
+    val scope = rememberCoroutineScope()
+    val ctx = LocalContext.current
+    var album by remember { mutableStateOf(known) }
+    val tracks = remember { mutableStateListOf<Track>() }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun load() {
+        if (loading) return
+        scope.launch {
+            loading = true
+            error = null
+            try {
+                val (info, list) = com.shiyin.player.jiehui.JiehuiApi.albumTracks(albumId)
+                if (info != null) album = info
+                tracks.clear()
+                tracks.addAll(list)
+            } catch (e: Exception) {
+                error = e.message ?: "获取专辑曲目失败"
+            } finally {
+                loading = false
+            }
+        }
+    }
+    LaunchedEffect(albumId) { load() }
+
+    Column(Modifier.fillMaxSize()) {
+        SubTopBar(album?.name ?: "专辑", onBack = { nav.popBackStack() })
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(88.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                AsyncImage(
+                    model = album?.cover,
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    album?.name ?: "加载中…",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val meta = listOf(album?.artist ?: "", jiehuiYear(album?.publishTime ?: 0L),
+                    if (tracks.isNotEmpty()) "${tracks.size}首" else "")
+                    .filter { it.isNotBlank() }.joinToString(" · ")
+                if (meta.isNotBlank()) {
+                    Text(meta, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+        ) {
+            Button(
+                onClick = { if (tracks.isNotEmpty()) PlayerBus.playAll(tracks.toList()) },
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(painterResource(R.drawable.ic_play), contentDescription = null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("播放全部")
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = {
+                    if (tracks.isEmpty()) return@Button
+                    AppStore.upsertGalbum(
+                        Galbum(
+                            id = "jiehui-album-$albumId",
+                            title = album?.name ?: "专辑",
+                            author = album?.artist?.ifBlank { "解灰" } ?: "解灰",
+                            cover = album?.cover,
+                            tracks = tracks.toMutableList(),
+                        )
+                    )
+                    android.widget.Toast.makeText(ctx, "已存为歌单", android.widget.Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(painterResource(R.drawable.ic_folder), contentDescription = null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("存为歌单")
+            }
+        }
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                bottom = BottomBarMetrics.clearHeight.value + 12.dp,
+            ),
+        ) {
+            itemsIndexed(tracks) { _, t ->
+                val q = AppStore.queue.value
+                TrackRow(
+                    track = t,
+                    active = q.tracks.getOrNull(q.index)?.key == t.key,
+                    onPlay = { PlayerBus.playTrack(t) },
+                    onAddTo = { PlayerBus.openAddTo(t) },
+                    onOpen = { PlayerBus.playTrack(t) },
+                    card = AppStore.settings.value.listRowCard,
+                )
+            }
+            item {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when {
+                        error != null -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(error ?: "", color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall)
+                            TextButton(onClick = { load() }) { Text("重试") }
+                        }
+                        loading -> CircularProgressIndicator(Modifier.height(24.dp))
+                        tracks.isEmpty() -> Text("没有曲目",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 解灰歌手页:专辑列表(和网站一致走专辑路径),点专辑进曲目 */
+@Composable
+fun JiehuiArtistPage(nav: NavHostController, artistId: Long) {
+    val artist = SearchState.artists.firstOrNull { it.id == artistId }
+    val scope = rememberCoroutineScope()
+    val albums = remember { mutableStateListOf<com.shiyin.player.jiehui.JiehuiAlbum>() }
+    var page by remember { mutableStateOf(0) }
+    var isEnd by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var total by remember { mutableStateOf(0) }
+
+    fun load(pageNo: Int) {
+        if (loading) return
+        scope.launch {
+            loading = true
+            error = null
+            try {
+                val r = com.shiyin.player.jiehui.JiehuiApi.artistAlbums(artistId, pageNo)
+                val known = albums.map { it.id }.toHashSet()
+                albums.addAll(r.items.filter { known.add(it.id) })
+                total = r.numResults
+                isEnd = r.isEnd || (total > 0 && albums.size >= total)
+                page = pageNo
+            } catch (e: Exception) {
+                error = e.message ?: "获取歌手专辑失败"
+            } finally {
+                loading = false
+            }
+        }
+    }
+    LaunchedEffect(artistId) { load(1) }
+
+    Column(Modifier.fillMaxSize()) {
+        SubTopBar(artist?.name ?: "歌手", onBack = { nav.popBackStack() })
+        if (artist != null) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Avatar(artist.avatar, 64.dp)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(artist.name, style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface)
+                    val meta = listOf(
+                        if (artist.albumSize > 0) "${artist.albumSize}张专辑" else "",
+                        if (artist.musicSize > 0) "${artist.musicSize}首歌" else "",
+                        artist.alias,
+                    ).filter { it.isNotBlank() }.joinToString(" · ")
+                    if (meta.isNotBlank()) {
+                        Text(meta, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                bottom = BottomBarMetrics.clearHeight.value + 12.dp,
+            ),
+        ) {
+            itemsIndexed(albums) { _, a ->
+                JiehuiAlbumRow(a) { nav.navigate("jiehui-album/${a.id}") }
+            }
+            item {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when {
+                        error != null -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(error ?: "", color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall)
+                            TextButton(onClick = { load(page + 1) }) { Text("重试加载更多") }
+                        }
+                        loading -> CircularProgressIndicator(Modifier.height(24.dp))
+                        !isEnd -> TextButton(onClick = { load(page + 1) }) {
+                            Text("加载更多(已加载 ${albums.size}${if (total > 0) "/$total" else ""})")
+                        }
+                        else -> Text("没有更多了(共 ${albums.size} 张专辑)",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+    }
+}

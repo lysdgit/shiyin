@@ -60,7 +60,9 @@ import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.bili.BiliUser
 import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.Track
+import com.shiyin.player.jiehui.JiehuiAlbum
 import com.shiyin.player.jiehui.JiehuiApi
+import com.shiyin.player.jiehui.JiehuiArtist
 import com.shiyin.player.player.PlayerBus
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -75,6 +77,8 @@ object SearchState {
     var type by mutableStateOf("video") // video / user
     var videos = mutableStateListOf<Track>()
     var users = mutableStateListOf<BiliUser>()
+    var albums = mutableStateListOf<JiehuiAlbum>() // 解灰专辑搜索结果
+    var artists = mutableStateListOf<JiehuiArtist>() // 解灰歌手搜索结果
     var numResults by mutableStateOf(0)
     var page by mutableStateOf(0)
     var isEnd by mutableStateOf(false)
@@ -88,6 +92,8 @@ object SearchState {
     fun reset() {
         videos.clear()
         users.clear()
+        albums.clear()
+        artists.clear()
         page = 0
         isEnd = false
         numResults = 0
@@ -119,7 +125,21 @@ fun SearchPage(nav: NavHostController) {
             SearchState.loading = true
             SearchState.error = null
             try {
-                if (isJiehui) {
+                if (isJiehui && SearchState.type == "album") {
+                    val r = JiehuiApi.searchAlbums(kw, pageNo)
+                    if (fresh) SearchState.albums.clear()
+                    val known = SearchState.albums.map { it.id }.toHashSet()
+                    SearchState.albums.addAll(r.items.filter { known.add(it.id) })
+                    SearchState.numResults = r.numResults
+                    SearchState.isEnd = r.isEnd
+                } else if (isJiehui && SearchState.type == "artist") {
+                    val r = JiehuiApi.searchArtists(kw, pageNo)
+                    if (fresh) SearchState.artists.clear()
+                    val known = SearchState.artists.map { it.id }.toHashSet()
+                    SearchState.artists.addAll(r.items.filter { known.add(it.id) })
+                    SearchState.numResults = r.numResults
+                    SearchState.isEnd = r.isEnd
+                } else if (isJiehui) {
                     val r = JiehuiApi.search(kw)
                     SearchState.videos.clear()
                     SearchState.videos.addAll(r.items)
@@ -229,7 +249,7 @@ fun SearchPage(nav: NavHostController) {
                 value = SearchState.query,
                 onValueChange = { SearchState.query = it },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text(if (isJiehui) "搜索歌曲 / 歌手(解灰)" else "搜索 B 站视频 / UP主", style = MaterialTheme.typography.bodyMedium) },
+                placeholder = { Text(if (isJiehui) "搜索歌曲 / 专辑 / 歌手(解灰)" else "搜索 B 站视频 / UP主", style = MaterialTheme.typography.bodyMedium) },
                 singleLine = true,
                 shape = RoundedCornerShape(24.dp),
                 colors = TextFieldDefaults.colors(
@@ -269,7 +289,31 @@ fun SearchPage(nav: NavHostController) {
                 },
                 label = { Text(if (isJiehui) "歌曲" else "视频") },
             )
-            if (!isJiehui) {
+            if (isJiehui) {
+                // 解灰:单曲/专辑/歌手(和网站搜索类型切换一致)
+                Spacer(Modifier.width(8.dp))
+                FilterChip(
+                    selected = SearchState.type == "album",
+                    onClick = {
+                        if (SearchState.type != "album") {
+                            SearchState.type = "album"
+                            if (SearchState.searched) doSearch()
+                        }
+                    },
+                    label = { Text("专辑") },
+                )
+                Spacer(Modifier.width(8.dp))
+                FilterChip(
+                    selected = SearchState.type == "artist",
+                    onClick = {
+                        if (SearchState.type != "artist") {
+                            SearchState.type = "artist"
+                            if (SearchState.searched) doSearch()
+                        }
+                    },
+                    label = { Text("歌手") },
+                )
+            } else {
                 Spacer(Modifier.width(8.dp))
                 FilterChip(
                 selected = SearchState.type == "user",
@@ -348,7 +392,7 @@ fun SearchPage(nav: NavHostController) {
                         }
                         Spacer(Modifier.height(16.dp))
                         Text(
-                            if (isJiehui) "搜一搜歌曲或歌手" else "搜一搜 B 站视频或 UP主",
+                            if (isJiehui) "搜一搜歌曲、专辑或歌手" else "搜一搜 B 站视频或 UP主",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
@@ -406,6 +450,62 @@ fun SearchPage(nav: NavHostController) {
                                     style = MaterialTheme.typography.labelSmall,
                                 )
                             }
+                        }
+                    }
+                }
+            }
+            SearchState.type == "album" -> {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = BottomBarMetrics.clearHeight.value + 12.dp),
+                ) {
+                    itemsIndexed(SearchState.albums) { _, a ->
+                        JiehuiAlbumRow(a) { nav.navigate("jiehui-album/${a.id}") }
+                    }
+                    item {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (SearchState.loading) CircularProgressIndicator(Modifier.height(24.dp))
+                            else if (!SearchState.isEnd) TextButton(
+                                onClick = { loadPage(SearchState.page + 1, fresh = false) }
+                            ) { Text("加载更多") }
+                            else Text(
+                                "没有更多了",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    }
+                }
+            }
+            SearchState.type == "artist" -> {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = BottomBarMetrics.clearHeight.value + 12.dp),
+                ) {
+                    itemsIndexed(SearchState.artists) { _, a ->
+                        JiehuiArtistRow(a) { nav.navigate("jiehui-artist/${a.id}") }
+                    }
+                    item {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (SearchState.loading) CircularProgressIndicator(Modifier.height(24.dp))
+                            else if (!SearchState.isEnd) TextButton(
+                                onClick = { loadPage(SearchState.page + 1, fresh = false) }
+                            ) { Text("加载更多") }
+                            else Text(
+                                "没有更多了",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
                         }
                     }
                 }
