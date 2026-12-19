@@ -638,7 +638,6 @@ fun TrackRow(
             Text(
                 buildString {
                     append(track.author)
-                    if (track.isJiehui) append(" · 解灰")
                     if (track.duration > 0) append(" · ${BiliApi.formatDuration(track.duration)}")
                     if (track.play > 0) append(" · ${BiliApi.formatCount(track.play)}次播放")
                 },
