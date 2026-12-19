@@ -5,6 +5,7 @@ import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.PageRef
 import com.shiyin.player.data.Track
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
@@ -759,6 +760,8 @@ object BiliApi {
 
         suspend fun tryList(wbi: Boolean): List<JsonElement> = try {
             subtitleList(wbi)
+        } catch (e: CancellationException) {
+            throw e // 切歌取消旧请求,不能吞掉后拿旧结果覆盖新歌
         } catch (e: BiliException) {
             if (e.code == -101 && BiliAuth.isLoggedIn) BiliAuth.markExpired()
             emptyList()
@@ -771,10 +774,14 @@ object BiliApi {
             ?: subs.firstOrNull { (it.s("lan") ?: "").startsWith("ai-") }
             ?: subs.firstOrNull { !it.s("subtitle_url").isNullOrBlank() }
         val subUrl = httpsUrl(pick?.s("subtitle_url")) ?: return emptyList()
-        val body = runCatching {
+        val body = try {
             getJson(subUrl, mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/"))
                 .a("body")?.items().orEmpty()
-        }.getOrDefault(emptyList())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
         val lines = body.mapNotNull { b ->
             val text = decodeEntities(b.s("content")).trim()
             if (text.isEmpty()) null
@@ -982,6 +989,8 @@ object BiliApi {
                 cid = track.cid ?: pg?.cid ?: info.cid,
                 pages = track.pages ?: pages.takeIf { it.size > 1 },
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             track
         }

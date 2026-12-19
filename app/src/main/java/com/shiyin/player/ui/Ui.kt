@@ -134,7 +134,9 @@ fun ShiyinApp() {
                 startDestination = "main",
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
+                    // 全屏歌词页背景要延伸到状态栏下与之融为一体,内容自行避让状态栏;
+                    // 其余页面保持状态栏内边距
+                    .then(if (route == "lyrics") Modifier else Modifier.statusBarsPadding())
                     .layerBackdrop(backdrop),
             ) {
                 composable("main") {
@@ -566,7 +568,8 @@ fun Cover(url: String?, size: Dp, radius: Int = 6) {
             modifier = Modifier.size(size * 0.45f),
         )
         AsyncImage(
-            model = url,
+            // http 明文封面升级 https:Android 禁 cleartext,网易云 detail 图是 http 会被拦
+            model = url?.let { if (it.startsWith("http://")) "https://" + it.removePrefix("http://") else it },
             contentDescription = null,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop,

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -51,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -65,16 +68,26 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.foundation.border
 import androidx.navigation.NavHostController
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
+import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import coil3.toBitmap
 import com.shiyin.player.R
 import com.shiyin.player.bili.BiliApi
-import com.shiyin.player.bili.BiliAuth
 import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.Track
 import com.shiyin.player.jiehui.JiehuiApi
 import com.shiyin.player.player.PlayerBus
+import com.shiyin.player.util.Downloader
+import android.widget.Toast
+import androidx.compose.material3.LinearProgressIndicator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -147,21 +160,41 @@ fun FullPlayer(nav: NavHostController) {
     var dragAccum by remember { mutableFloatStateOf(0f) }
     var dialog by remember { mutableStateOf<String?>(null) }
     var coverViewer by remember { mutableStateOf(false) }
+    // 下载:先探大小弹窗确认,再下载到 Download 目录并显示进度
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var downloadInfo by remember { mutableStateOf<Downloader.DownloadInfo?>(null) }
+    var downloadPreparing by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf<Pair<Long, Long?>?>(null) }
     // 歌词:B站走 CC 字幕,解灰走 /lyric;开关持久化在设置里
     var showLyrics by remember { mutableStateOf(AppStore.settings.value.showLyrics) }
-    var lyrics by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
-    var lyricsLoading by remember { mutableStateOf(false) }
+    // 歌词状态带曲目 key:切歌瞬间旧歌词立即失效(不残留上一首),
+    // 旧请求晚返回也只会写到旧 key 上,不会串台到新歌
+    var lyricsState by remember { mutableStateOf<Pair<String?, List<LyricLine>>>(null to emptyList()) }
+    var lyricsLoadingKey by remember { mutableStateOf<String?>(null) }
+    val lyrics = if (lyricsState.first == track?.key) lyricsState.second else emptyList()
+    val lyricsLoading = lyricsLoadingKey != null && lyricsLoadingKey == track?.key
 
     LaunchedEffect(track?.key, showLyrics) {
-        lyrics = emptyList()
         val t = track
+        val key = t?.key
+        lyricsState = key to emptyList()
         if (showLyrics && t != null) {
-            lyricsLoading = true
-            lyrics = runCatching {
-                if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
-                else BiliApi.getSubtitles(t)
-            }.getOrDefault(emptyList())
-            lyricsLoading = false
+            lyricsLoadingKey = key
+            try {
+                val lines =
+                    if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
+                    else BiliApi.getSubtitles(t)
+                if (isActive) lyricsState = key to lines
+            } catch (e: CancellationException) {
+                throw e // 取消不能被吞,否则旧请求结果会覆盖新歌歌词
+            } catch (_: Exception) {
+                if (isActive) lyricsState = key to emptyList()
+            } finally {
+                if (isActive && lyricsLoadingKey == key) lyricsLoadingKey = null
+            }
+        } else {
+            lyricsLoadingKey = null
         }
     }
 
@@ -298,11 +331,7 @@ fun FullPlayer(nav: NavHostController) {
                     Text(
                         when {
                             lyricsLoading -> "歌词加载中…"
-                            lyrics.isEmpty() -> when {
-                                track?.isJiehui == true -> "这首歌没有歌词"
-                                BiliAuth.isLoggedIn -> "这个视频没有CC字幕"
-                                else -> "没有CC字幕,登录B站后可获取AI字幕(设置页扫码)"
-                            }
+                            lyrics.isEmpty() -> "无字幕"
                             currentLyric >= 0 -> lyrics[currentLyric].text
                             else -> lyrics.first().text
                         },
@@ -423,6 +452,37 @@ fun FullPlayer(nav: NavHostController) {
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                     }
+                    TextButton(
+                        enabled = track != null && !downloadPreparing && downloadProgress == null,
+                        onClick = {
+                            val t = track ?: return@TextButton
+                            downloadPreparing = true
+                            scope.launch {
+                                try {
+                                    downloadInfo = Downloader.prepare(t, AppStore.settings.value.quality)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    Toast.makeText(ctx, e.message ?: "获取下载信息失败", Toast.LENGTH_LONG).show()
+                                } finally {
+                                    downloadPreparing = false
+                                }
+                            }
+                        },
+                    ) {
+                        Text(
+                            when {
+                                downloadPreparing -> "获取中…"
+                                downloadProgress != null -> {
+                                    val (done, total) = downloadProgress!!
+                                    if (total != null && total > 0) "下载中 ${(done * 100 / total)}%"
+                                    else "下载中…"
+                                }
+                                else -> "下载"
+                            },
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                     TextButton(onClick = {
                         showLyrics = true
                         AppStore.settings.value = AppStore.settings.value.copy(showLyrics = true)
@@ -441,6 +501,71 @@ fun FullPlayer(nav: NavHostController) {
                 }
             }
         }
+    }
+
+    // 下载确认:歌名/音质/文件大小,确认后才下载
+    downloadInfo?.let { info ->
+        AlertDialog(
+            onDismissRequest = { downloadInfo = null },
+            title = { Text("下载这首歌?") },
+            text = {
+                Text(
+                    "${info.title}\n" +
+                        "音质:${Downloader.qualityLabel(AppStore.settings.value.quality)}\n" +
+                        "文件大小:${Downloader.formatSize(info.sizeBytes)}\n" +
+                        "保存到:Download/${info.fileName}"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    downloadInfo = null
+                    downloadProgress = 0L to info.sizeBytes
+                    scope.launch {
+                        try {
+                            val name = Downloader.download(ctx, info) { done, total ->
+                                downloadProgress = done to total
+                            }
+                            Toast.makeText(ctx, "已下载到 Download/$name", Toast.LENGTH_LONG).show()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Toast.makeText(ctx, e.message ?: "下载失败", Toast.LENGTH_LONG).show()
+                        } finally {
+                            downloadProgress = null
+                        }
+                    }
+                }) { Text("下载") }
+            },
+            dismissButton = {
+                TextButton(onClick = { downloadInfo = null }) { Text("取消") }
+            },
+        )
+    }
+    // 下载进度弹窗
+    downloadProgress?.let { (done, total) ->
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("下载中") },
+            text = {
+                Column {
+                    Text(
+                        if (total != null && total > 0)
+                            "${Downloader.formatSize(done)} / ${Downloader.formatSize(total)} (${done * 100 / total}%)"
+                        else "已下载 ${Downloader.formatSize(done)}"
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    if (total != null && total > 0) {
+                        LinearProgressIndicator(
+                            progress = { (done.toFloat() / total).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            },
+            confirmButton = {},
+        )
     }
 
     if (coverViewer && track?.cover != null) {
@@ -492,28 +617,90 @@ fun FullLyrics(nav: NavHostController) {
     val playing = PlayerBus.isPlaying.value
     val dark = isDarkTheme()
 
+    // 状态栏/导航栏与歌词背景融为一体:背景已全幅延伸到系统栏下(见 Ui.kt 路由处理),
+    // 图标黑白按「封面平均亮度与主题罩层混合后」的实际背景明暗切换,每首歌不同;
+    // 退出歌词页恢复跟随主题的原样式,不影响其他页面
+    val activity = LocalContext.current as? androidx.activity.ComponentActivity
+    val context = LocalContext.current
+    val overlayColor = MaterialTheme.colorScheme.background
+    var coverLuminance by remember(track?.cover) { mutableStateOf<Float?>(null) }
+    LaunchedEffect(track?.cover) {
+        val url = track?.cover?.replaceFirst("http://", "https://") ?: return@LaunchedEffect
+        coverLuminance = runCatching {
+            val result = SingletonImageLoader.get(context).execute(
+                ImageRequest.Builder(context).data(url).size(48).build()
+            )
+            val bmp = (result as? SuccessResult)?.image?.toBitmap() ?: return@runCatching null
+            val small = android.graphics.Bitmap.createScaledBitmap(bmp, 24, 24, true)
+            var sum = 0.0
+            for (y in 0 until small.height) for (x in 0 until small.width) {
+                val p = small.getPixel(x, y)
+                sum += (0.299 * android.graphics.Color.red(p) +
+                    0.587 * android.graphics.Color.green(p) +
+                    0.114 * android.graphics.Color.blue(p)) / 255.0
+            }
+            (sum / (small.width * small.height)).toFloat()
+        }.getOrNull()
+    }
+    // 顶部罩层 alpha 与下方渐变一致;混合后偏暗用白图标,偏亮用黑图标,无封面时跟随主题
+    val topAlpha = if (dark) 0.55f else 0.65f
+    val bgDark = coverLuminance?.let {
+        topAlpha * overlayColor.luminance() + (1 - topAlpha) * it < 0.45f
+    } ?: dark
+    DisposableEffect(activity, dark, bgDark) {
+        fun style(lightIcons: Boolean) =
+            if (lightIcons) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            else SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT
+            )
+        activity?.enableEdgeToEdge(
+            statusBarStyle = style(bgDark),
+            navigationBarStyle = style(bgDark),
+        )
+        onDispose {
+            // 恢复原样式:图标深浅跟随应用主题(与 Ui.kt 全局设置一致)
+            activity?.enableEdgeToEdge(
+                statusBarStyle = style(dark),
+                navigationBarStyle = style(dark),
+            )
+        }
+    }
+
     var position by remember { mutableStateOf(0L) }
     var duration by remember { mutableStateOf(0L) }
     var dragging by remember { mutableStateOf(false) }
     var dragPos by remember { mutableFloatStateOf(0f) }
-    var lyrics by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
-    var lyricsLoading by remember { mutableStateOf(false) }
+    // 同播放页:歌词状态带曲目 key,切歌不残留、旧请求不串台
+    var lyricsState by remember { mutableStateOf<Pair<String?, List<LyricLine>>>(null to emptyList()) }
+    var lyricsLoadingKey by remember { mutableStateOf<String?>(null) }
+    val lyrics = if (lyricsState.first == track?.key) lyricsState.second else emptyList()
+    val lyricsLoading = lyricsLoadingKey != null && lyricsLoadingKey == track?.key
     val listState = rememberLazyListState()
     // 手动滑动后暂停自动滚动几秒,避免和用户抢滚动(Spotify 式)
     var autoScrollPausedUntil by remember { mutableStateOf(0L) }
 
     LaunchedEffect(track?.key) {
-        lyrics = emptyList()
         val t = track
+        val key = t?.key
+        lyricsState = key to emptyList()
+        autoScrollPausedUntil = 0L
+        runCatching { listState.scrollToItem(0) }
         if (t != null) {
-            lyricsLoading = true
-            lyrics = runCatching {
-                if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
-                else BiliApi.getSubtitles(t)
-            }.getOrDefault(emptyList())
-            lyricsLoading = false
-            autoScrollPausedUntil = 0L
-            runCatching { listState.scrollToItem(0) }
+            lyricsLoadingKey = key
+            try {
+                val lines =
+                    if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
+                    else BiliApi.getSubtitles(t)
+                if (isActive) lyricsState = key to lines
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (isActive) lyricsState = key to emptyList()
+            } finally {
+                if (isActive && lyricsLoadingKey == key) lyricsLoadingKey = null
+            }
+        } else {
+            lyricsLoadingKey = null
         }
     }
 
@@ -570,7 +757,9 @@ listState.animateScrollToItem(maxOf(0, currentLyric - 3))
             )
         )
         Column(
-            Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = 24.dp),
+            // 背景全幅延伸到状态栏下,内容避让状态栏/导航栏
+            Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+                .padding(horizontal = 24.dp),
         ) {
             // 顶栏:收起 + 小封面/歌名/歌手
             Row(
@@ -613,12 +802,7 @@ listState.animateScrollToItem(maxOf(0, currentLyric - 3))
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     lyrics.isEmpty() -> Text(
-                        when {
-                            track == null -> "未在播放"
-                            track.isJiehui -> "这首歌没有歌词"
-                            BiliAuth.isLoggedIn -> "这个视频没有CC字幕"
-                            else -> "没有CC字幕\n登录B站后可获取AI字幕(设置页扫码)"
-                        },
+                        if (track == null) "未在播放" else "无字幕",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
