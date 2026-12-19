@@ -4,6 +4,7 @@ import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.bili.SearchResult
 import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.Track
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -109,7 +110,13 @@ object JiehuiApi {
         validate: (JsonElement) -> Boolean = { (it.l("code") ?: -1L) == 200L },
     ): JsonElement {
         if (System.currentTimeMillis() >= neteaseBlockedUntil) {
-            val res = runCatching { getJson(neteaseUrl, referer = "$NETEASE/") }.getOrNull()
+            val res = try {
+                getJson(neteaseUrl, referer = "$NETEASE/")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
             if (res != null && validate(res)) return res
             val code = res?.l("code")
             // code=200 但完整性校验不过(如歌单曲目截断/无歌词)不算风控,不进冷却
@@ -509,7 +516,7 @@ object JiehuiApi {
      * 官方无歌词(code=200 但 lrc 为空)时也回退解灰站再试一次。
      */
     suspend fun getLyrics(songId: Long): List<LyricLine> {
-        val res = runCatching {
+        val res = try {
             getJsonPreferNetease(
                 "$NETEASE/api/song/lyric?id=$songId&lv=-1&kv=-1&tv=-1",
                 "$BASE/lyric?id=$songId",
@@ -517,7 +524,11 @@ object JiehuiApi {
                     (r.l("code") ?: -1L) == 200L && !r.o("lrc")?.s("lyric").isNullOrBlank()
                 },
             )
-        }.getOrNull() ?: return emptyList()
+        } catch (e: CancellationException) {
+            throw e // 切歌取消旧请求,不能吞掉后拿旧歌词覆盖新歌
+        } catch (_: Exception) {
+            null
+        } ?: return emptyList()
         val lrc = res.o("lrc")?.s("lyric") ?: res.s("lrc") ?: return emptyList()
         val tag = Regex("""\[(\d+):(\d+(?:\.\d+)?)]""")
         val raw = mutableListOf<Pair<Long, String>>()

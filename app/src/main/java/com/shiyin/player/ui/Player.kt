@@ -74,7 +74,9 @@ import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.Track
 import com.shiyin.player.jiehui.JiehuiApi
 import com.shiyin.player.player.PlayerBus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -149,19 +151,33 @@ fun FullPlayer(nav: NavHostController) {
     var coverViewer by remember { mutableStateOf(false) }
     // 歌词:B站走 CC 字幕,解灰走 /lyric;开关持久化在设置里
     var showLyrics by remember { mutableStateOf(AppStore.settings.value.showLyrics) }
-    var lyrics by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
-    var lyricsLoading by remember { mutableStateOf(false) }
+    // 歌词状态带曲目 key:切歌瞬间旧歌词立即失效(不残留上一首),
+    // 旧请求晚返回也只会写到旧 key 上,不会串台到新歌
+    var lyricsState by remember { mutableStateOf<Pair<String?, List<LyricLine>>>(null to emptyList()) }
+    var lyricsLoadingKey by remember { mutableStateOf<String?>(null) }
+    val lyrics = if (lyricsState.first == track?.key) lyricsState.second else emptyList()
+    val lyricsLoading = lyricsLoadingKey != null && lyricsLoadingKey == track?.key
 
     LaunchedEffect(track?.key, showLyrics) {
-        lyrics = emptyList()
         val t = track
+        val key = t?.key
+        lyricsState = key to emptyList()
         if (showLyrics && t != null) {
-            lyricsLoading = true
-            lyrics = runCatching {
-                if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
-                else BiliApi.getSubtitles(t)
-            }.getOrDefault(emptyList())
-            lyricsLoading = false
+            lyricsLoadingKey = key
+            try {
+                val lines =
+                    if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
+                    else BiliApi.getSubtitles(t)
+                if (isActive) lyricsState = key to lines
+            } catch (e: CancellationException) {
+                throw e // 取消不能被吞,否则旧请求结果会覆盖新歌歌词
+            } catch (_: Exception) {
+                if (isActive) lyricsState = key to emptyList()
+            } finally {
+                if (isActive && lyricsLoadingKey == key) lyricsLoadingKey = null
+            }
+        } else {
+            lyricsLoadingKey = null
         }
     }
 
@@ -496,24 +512,37 @@ fun FullLyrics(nav: NavHostController) {
     var duration by remember { mutableStateOf(0L) }
     var dragging by remember { mutableStateOf(false) }
     var dragPos by remember { mutableFloatStateOf(0f) }
-    var lyrics by remember { mutableStateOf<List<LyricLine>>(emptyList()) }
-    var lyricsLoading by remember { mutableStateOf(false) }
+    // 同播放页:歌词状态带曲目 key,切歌不残留、旧请求不串台
+    var lyricsState by remember { mutableStateOf<Pair<String?, List<LyricLine>>>(null to emptyList()) }
+    var lyricsLoadingKey by remember { mutableStateOf<String?>(null) }
+    val lyrics = if (lyricsState.first == track?.key) lyricsState.second else emptyList()
+    val lyricsLoading = lyricsLoadingKey != null && lyricsLoadingKey == track?.key
     val listState = rememberLazyListState()
     // 手动滑动后暂停自动滚动几秒,避免和用户抢滚动(Spotify 式)
     var autoScrollPausedUntil by remember { mutableStateOf(0L) }
 
     LaunchedEffect(track?.key) {
-        lyrics = emptyList()
         val t = track
+        val key = t?.key
+        lyricsState = key to emptyList()
+        autoScrollPausedUntil = 0L
+        runCatching { listState.scrollToItem(0) }
         if (t != null) {
-            lyricsLoading = true
-            lyrics = runCatching {
-                if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
-                else BiliApi.getSubtitles(t)
-            }.getOrDefault(emptyList())
-            lyricsLoading = false
-            autoScrollPausedUntil = 0L
-            runCatching { listState.scrollToItem(0) }
+            lyricsLoadingKey = key
+            try {
+                val lines =
+                    if (t.isJiehui) t.songId?.let { JiehuiApi.getLyrics(it) } ?: emptyList()
+                    else BiliApi.getSubtitles(t)
+                if (isActive) lyricsState = key to lines
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (isActive) lyricsState = key to emptyList()
+            } finally {
+                if (isActive && lyricsLoadingKey == key) lyricsLoadingKey = null
+            }
+        } else {
+            lyricsLoadingKey = null
         }
     }
 
