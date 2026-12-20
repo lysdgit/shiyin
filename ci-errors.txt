@@ -1,3 +1,4 @@
+> Task :app:checkReleaseDuplicateClasses
 > Task :app:generateReleaseBuildConfig
 > Task :app:generateReleaseResources
 
@@ -21,12 +22,12 @@ Unable to strip the following libraries, packaging them as they are: libandroidx
 > Task :app:processReleaseMainManifest
 > Task :app:processReleaseManifest
 > Task :app:extractProguardFiles
+> Task :app:processReleaseManifestForPackage
 > Task :app:mergeReleaseStartupProfile
 > Task :app:generateReleaseAssets UP-TO-DATE
 > Task :app:mergeReleaseAssets
 > Task :app:compressReleaseAssets
 > Task :app:extractReleaseVersionControlInfo
-> Task :app:processReleaseManifestForPackage
 > Task :app:collectReleaseDependencies
 > Task :app:processReleaseResources
 > Task :app:sdkReleaseDependencyData
@@ -35,11 +36,10 @@ Unable to strip the following libraries, packaging them as they are: libandroidx
 > Task :app:writeReleaseSigningConfigVersions
 
 > Task :app:compileReleaseKotlin
-e: file:///home/runner/work/shiyin/shiyin/app/src/main/java/com/shiyin/player/ui/Ui.kt:105:23 Unresolved reference. None of the following candidates is applicable because of a receiver type mismatch:
-fun ComponentActivity.enableEdgeToEdge(statusBarStyle: SystemBarStyle = ..., navigationBarStyle: SystemBarStyle = ...): Unit
+e: file:///home/runner/work/shiyin/shiyin/app/src/main/java/com/shiyin/player/bili/BiliApi.kt:817:19 Argument type mismatch: actual type is 'Long?', but 'Long' was expected.
 
 > Task :app:compileReleaseKotlin FAILED
-gradle/actions: Writing build results to /home/runner/work/_temp/.gradle-actions/build-results/__run_2-1794668020495.json
+gradle/actions: Writing build results to /home/runner/work/_temp/.gradle-actions/build-results/__run_2-1797766340458.json
 
 [Incubating] Problems report is available at: file:///home/runner/work/shiyin/shiyin/build/reports/problems/problems-report.html
 
@@ -56,5 +56,5 @@ Execution failed for task ':app:compileReleaseKotlin' (registered by plugin 'com
 > Run with --scan to get full insights from a Build Scan (powered by Develocity).
 > Get more help at https://help.gradle.org.
 
-BUILD FAILED in 36s
+BUILD FAILED in 32s
 35 actionable tasks: 34 executed, 1 up-to-date
