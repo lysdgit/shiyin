@@ -839,7 +839,7 @@ object BiliApi {
         val loggedInAtStart = BiliAuth.isLoggedIn
         // 缓存键带登录态代次:登录/退出/过期后旧结果自然失效
         // (BiliAuth 变化时还会 cacheDelPrefix("sub:") 主动清掉)
-        val cacheKey = "sub:$bvid|$cid|e$epochAtStart"
+        val cacheKey = "sub2:$bvid|$cid|e$epochAtStart"
         (cacheGet(cacheKey) as? LyricResult)?.let { return it }
         // 先确保 buvid 已取到(从歌单直接播放时可能还没走过搜索)
         try {
@@ -853,12 +853,12 @@ object BiliApi {
         fun cacheResult(result: LyricResult) {
             // 请求中途登录态变化:结果不写新登录态的缓存
             if (BiliAuth.authEpoch != epochAtStart) return
-            val ttl = if (result.quality == LyricQuality.FULL) {
-                30 * 60 * 1000L
-            } else {
-                3 * 60 * 1000L
+            // 只缓存完整结果:降级/未确认结果若进内层缓存,切走再切回
+            // 也会被旧降级结果挡住、不会重新拉取确认(LyricsStore 的
+            // 降级缓存会在切歌时清掉,内层不能再留一份)
+            if (result.quality == LyricQuality.FULL) {
+                cacheSet(cacheKey, result, 30 * 60 * 1000L)
             }
-            cacheSet(cacheKey, result, ttl)
         }
 
         // 返回字幕列表 + need_login_subtitle(AI 字幕需登录才下发) + 错误码
@@ -867,7 +867,14 @@ object BiliApi {
             loginOnly: Boolean,
         ): Triple<List<JsonElement>, Boolean, Int?> {
             val url = if (!wbi) {
-                "https://api.bilibili.com/x/player/v2?bvid=${encodeParam(bvid)}&cid=$cid"
+                // 老接口按 aid+cid 查字幕(与本地测试脚本一致);只带 bvid 时
+                // B站后端偶发把别的视频的字幕轨道映射回来,响应归属字段
+                // 却仍是本视频,单靠响应校验挡不住
+                if (validated.aid > 0) {
+                    "https://api.bilibili.com/x/player/v2?aid=${validated.aid}&cid=$cid&subtitle=1"
+                } else {
+                    "https://api.bilibili.com/x/player/v2?bvid=${encodeParam(bvid)}&cid=$cid&subtitle=1"
+                }
             } else {
                 val params = mutableMapOf("bvid" to bvid, "cid" to cid.toString())
                 validated.aid.takeIf { it > 0 }?.let { params["aid"] = it.toString() }
@@ -1009,25 +1016,123 @@ object BiliApi {
         // 重试矩阵:(老接口/wbi) × (带 buvid/只带登录 Cookie);
         // 已登录四组合全试,wbi+loginOnly 为新增组合;
         // 未登录三组合,loginOnly 即无 cookie,用来绕开 buvid 风控
+        // WBI 签名接口优先:未签名老接口是已知会间歇性返回别的视频
+        // 字幕的入口(yt-dlp 等公开报告),只能作交叉验证的后备组合,
+        // 不能排第一先入为主。注意四个组合最终都打到同一套后端,
+        // 并非真正独立信源,双组合一致只能挡瞬时随机错映射,挡不住
+        // 后端对某 cid 的确定性错映射——那靠下面的文件名归属校验。
         val combos = if (loggedInAtStart) {
-            listOf(false to false, true to false, false to true, true to true)
+            listOf(true to false, false to false, true to true, false to true)
         } else {
-            listOf(false to false, true to false, false to true)
+            listOf(true to false, false to false, false to true)
         }
-        // 保留全部可用轨道(供全屏页右上角切换语言):跨组合合并、按 lan
-        // 去重,正文逐条 fetchBody(含时长合理性校验),无 URL 占位已过滤。
-        // 已登录且还没拿到 ai-zh 时继续换组合找(人工/其他只作兜底,降级
-        // 质量短 TTL);拿到 ai-zh 或未登录拿到中文即停,避免无谓重试。
-        val collected = LinkedHashMap<String, LyricTrack>()
+        // 保留全部可用轨道(供全屏页右上角切换语言)。归属确认分三层:
+        // 1) AI 字幕文件名归属校验(最硬):aisubtitle 的 AI 字幕文件
+        //    名以 <aid><cid> 开头(公开样本与 Folia 等项目均如此校验),
+        //    错映射回来的别的视频字幕文件名带的是别人的 aid+cid,
+        //    前缀对不上直接丢弃、连正文都不拉;前缀对上即归属确凿,
+        //    单组合即可采信,不必等双确认(也避免第二组合被风控时
+        //    明明拿对了却显示无字幕)。
+        // 2) 文件名无归属信息(人工字幕 hash 名、AI 轨道异常命名):
+        //    正文指纹经 >=2 个组合一致才确认;出现冲突指纹时要求
+        //    严格多数(>半数且>=2),1:1/2:2 平局整轨丢弃,不赌。
+        // 3) 人工轨道单组合只认 WBI 签名接口的结果;未签名老接口
+        //    单独给的人工字幕同样可能是错映射,不采信。
+        // 三态契约(调用方据此分流):
+        //   null  = 硬拒绝,连正文都不拉:host 不是 B站 CDN,或 ai-zh
+        //          文件名是 <aid><cid> 命名但编号不是本视频——这是确凿的
+        //          错映射(2026-12 真接口实测:错映射 URL 全部带别人的
+        //          aid+cid 前缀,见 哔哩哔哩CC字幕问题说明.md 实测记录)
+        //   true  = 文件名归属已验证,单组合即可采信(仅 ai-zh:
+        //          实测 <aid><cid> 命名规律只对中文 AI 字幕成立)
+        //   false = 无从验证(人工字幕 hash 名;其他语言 AI 字幕也是
+        //          纯 hash 命名——BV1NtJB6TEkE 实测 7 条外语 AI 轨道
+        //          内容正确但文件名无编号):走双组合/严格多数确认通道
+        fun ownershipOf(lan: String, rawUrl: String?): Boolean? {
+            val url = httpsUrl(rawUrl) ?: return null
+            val host = url.substringAfter("://", "").substringBefore("/")
+                .substringBefore(":").lowercase()
+            if (!(host == "hdslb.com" || host.endsWith(".hdslb.com") ||
+                    host.endsWith(".bilibili.com"))
+            ) return null
+            val base = url.substringBefore("?").substringAfterLast("/")
+                .removeSuffix(".json")
+            val isAi = lan.startsWith("ai-") || url.contains("/ai_subtitle/")
+            if (!isAi) return false
+            // 文件名 <aid><cid> 规律只对 ai-zh 成立(实测):其他语言
+            // AI 字幕是纯 hash 命名,无编号可校验——返回 false 走
+            // 双组合确认通道(误判只会拒绝不放行,安全)
+            if (!lan.startsWith("ai-zh")) return false
+            if (validated.aid <= 0) return false
+            val expected = "${validated.aid}$cid"
+            return when {
+                base.startsWith(expected) -> true
+                // 数字开头说明是 <aid><cid> 命名但不是本视频:错映射
+                base.firstOrNull()?.isDigit() == true -> null
+                else -> false
+            }
+        }
+        data class Observation(
+            val combo: Int,
+            val wbi: Boolean,
+            val validated: Boolean,
+            val track: LyricTrack,
+            val fingerprint: String,
+        )
+        val observations = LinkedHashMap<String, MutableList<Observation>>()
         var collectedNeedLogin = false
+        fun fingerprintOf(lines: List<LyricLine>): String {
+            val raw = buildString {
+                append(lines.size).append('|')
+                for (l in lines) {
+                    append(l.fromMs).append('-').append(l.toMs)
+                        .append(':').append(l.text).append('\n')
+                }
+            }
+            return md5(raw)
+        }
+        fun confirmedTracks(): List<LyricTrack> = observations.values.mapNotNull { obs ->
+            // 文件名归属已验证的观察:归属确凿,直接采信;多份已验证
+            // 正文不一致时多半是截断差异,取组合数多、行数多的一份。
+            val validatedObs = obs.filter { it.validated }
+            if (validatedObs.isNotEmpty()) {
+                return@mapNotNull validatedObs.groupBy { it.fingerprint }.values
+                    .maxWithOrNull(
+                        compareBy<List<Observation>>(
+                            { g -> g.map { it.combo }.distinct().size },
+                            { g -> g.first().track.lines.size },
+                        )
+                    )?.first()?.track
+            }
+            val groups = obs.groupBy { it.fingerprint }.values
+                .map { g -> g to g.map { it.combo }.distinct().size }
+            val totalCombos = obs.map { it.combo }.distinct().size
+            if (groups.size > 1) {
+                // 冲突指纹:严格多数才采信,平局(1:1/2:2)整轨丢弃。
+                // 此前取第一个达到双组合的指纹,2:2 时等于抛硬币。
+                val (best, bestCount) = groups.maxByOrNull { it.second } ?: return@mapNotNull null
+                return@mapNotNull best.first().track
+                    .takeIf { bestCount >= 2 && bestCount * 2 > totalCombos }
+            }
+            // 无冲突单指纹:AI 轨道要求双组合一致;人工轨道单组合
+            // 只认 WBI 签名接口,未签名老接口单独给的不采信。
+            val only = obs.firstOrNull() ?: return@mapNotNull null
+            val comboCount = obs.map { it.combo }.distinct().size
+            when {
+                comboCount >= 2 -> only.track
+                !only.track.id.startsWith("ai-") && only.wbi -> only.track
+                else -> null
+            }
+        }.sortedBy { priority(it.id) }
         fun buildResult(): LyricResult? {
-            if (collected.isEmpty()) return null
-            val tracks = collected.values.sortedBy { priority(it.id) }
+            val tracks = confirmedTracks()
+            if (tracks.isEmpty()) return null
             val def = tracks.first()
             val (quality, source) = qualityOf(def.id, collectedNeedLogin)
             return LyricResult(def.lines, quality, source, tracks, def.id)
         }
-        for ((wbi, loginOnly) in combos) {
+        for ((comboIndex, combo) in combos.withIndex()) {
+            val (wbi, loginOnly) = combo
             // 中途登录态变化(含 -101 markExpired):本轮结果作废,
             // LyricsStore 收到通知后会按新登录态重载
             if (BiliAuth.authEpoch != epochAtStart) return LyricResult.EMPTY
@@ -1039,16 +1144,31 @@ object BiliApi {
             var aiZhBodyFailed = false
             for (pick in candidates) {
                 val lan = (pick.s("lan") ?: "").trim()
-                if (lan.isEmpty() || collected.containsKey(lan)) continue
+                if (lan.isEmpty()) continue
+                // 本组合已观察过该 lan 就不重复拉正文
+                if (observations[lan]?.any { it.combo == comboIndex } == true) continue
+                val ownership = ownershipOf(lan, pick.s("subtitle_url"))
+                if (ownership == null) {
+                    // 文件名带别人的 aid+cid:错映射,连正文都不拉,
+                    // 换组合重新拉列表可能拿到对的
+                    if (lan.startsWith("ai-zh")) aiZhBodyFailed = true
+                    continue
+                }
                 val lines = fetchBody(pick)
                 if (lines.isEmpty()) {
                     if (lan.startsWith("ai-zh")) aiZhBodyFailed = true
                     continue // 某个 URL 过期/正文不合理就换下一条轨道
                 }
                 val label = pick.s("lan_doc")?.trim()?.takeIf { it.isNotBlank() } ?: lan
-                collected[lan] = LyricTrack(lan, label, lines)
+                observations.getOrPut(lan) { mutableListOf() }
+                    .add(
+                        Observation(
+                            comboIndex, wbi, ownership,
+                            LyricTrack(lan, label, lines), fingerprintOf(lines),
+                        )
+                    )
             }
-            if (aiZhBodyFailed && collected.keys.none { it.startsWith("ai-zh") }) {
+            if (aiZhBodyFailed && observations.keys.none { it.startsWith("ai-zh") }) {
                 // ai-zh 正文 URL 过期/失败:同组合重新拉列表拿新 URL 再试一次
                 val (subs2, _, _) = tryList(wbi, loginOnly)
                 val aiPicks = subs2.filter {
@@ -1057,22 +1177,41 @@ object BiliApi {
                 }
                 for (pick in aiPicks) {
                     val lan = (pick.s("lan") ?: "").trim()
-                    if (lan.isEmpty() || collected.containsKey(lan)) continue
+                    if (lan.isEmpty()) continue
+                    if (observations[lan]?.any { it.combo == comboIndex } == true) continue
+                    val ownership = ownershipOf(lan, pick.s("subtitle_url")) ?: continue
                     val lines = fetchBody(pick)
                     if (lines.isNotEmpty()) {
                         val label = pick.s("lan_doc")?.trim()?.takeIf { it.isNotBlank() } ?: lan
-                        collected[lan] = LyricTrack(lan, label, lines)
+                        observations.getOrPut(lan) { mutableListOf() }
+                            .add(
+                                Observation(
+                                    comboIndex, wbi, ownership,
+                                    LyricTrack(lan, label, lines), fingerprintOf(lines),
+                                )
+                            )
                     }
                 }
             }
-            val hasAiZh = collected.keys.any { it.startsWith("ai-zh") }
-            val hasZh = collected.keys.any { it.startsWith("zh") }
-            if (hasAiZh || (!loggedInAtStart && hasZh)) break
+            // 默认轨道已确认即可停:已登录认 ai-zh(文件名归属验证
+            // 通过的单组合也算确认),未登录认人工中文;只拿到未经
+            // 确认的 ai-zh 必须继续换组合交叉验证。
+            // 但还有已观察未确认的轨道(如无文件名归属的外语 AI
+            // 轨道,需双组合确认)时不提前停——它们要进切换列表,
+            // 继续到下一组合补第二个观察(BV1NtJB6TEkE:8 条 AI
+            // 轨道,前三个组合内确认完即停,第四个组合不再请求)
+            val confirmed = confirmedTracks()
+            val confirmedIds = confirmed.map { it.id }.toSet()
+            val aiZhConfirmed = confirmedIds.any { it.startsWith("ai-zh") }
+            val zhConfirmed = confirmedIds.any { it.startsWith("zh") }
+            val defaultConfirmed = aiZhConfirmed || (!loggedInAtStart && zhConfirmed)
+            val pending = observations.keys.any { it !in confirmedIds }
+            if (defaultConfirmed && !pending) break
             // need_login_subtitle=true 且未登录:AI 字幕不会下发,别无谓重试;
             // 已登录则继续换组合(可能是 buvid 干扰导致登录态没被识别)
-            if (!loggedInAtStart && needLogin) break
+            if (!loggedInAtStart && needLogin && observations.isEmpty()) break
         }
-        // 空结果不进内层缓存(LyricsStore 有 45s 负缓存),降级兜底短 TTL
+        // 空/降级结果不进内层缓存,切走再切回会重新拉取确认
         val result = buildResult() ?: return LyricResult.EMPTY
         cacheResult(result)
         return result
