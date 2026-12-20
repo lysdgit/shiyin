@@ -808,8 +808,8 @@ object BiliApi {
         val pgByP = info.pages.firstOrNull { it.p == p }
         val pgByCid = cid?.takeIf { it > 0 }?.let { c -> info.pages.firstOrNull { it.cid == c } }
         val chosen = pgByP ?: pgByCid
-        val resolvedCid = chosen?.cid?.takeIf { it > 0 }
-            ?: if (p <= 1) info.cid.takeIf { it > 0 } else null
+        val resolvedCid: Long = chosen?.cid?.takeIf { it > 0 }
+            ?: (if (p <= 1) info.cid.takeIf { it > 0 } else null)
             ?: return null
         return ValidatedPart(
             bvid = canonBvid,
