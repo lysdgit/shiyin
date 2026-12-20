@@ -6,6 +6,7 @@ import com.shiyin.player.bili.BiliAuth
 import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.LyricQuality
 import com.shiyin.player.data.LyricResult
+import com.shiyin.player.data.LyricTrack
 import com.shiyin.player.data.Track
 import com.shiyin.player.jiehui.JiehuiApi
 import kotlinx.coroutines.CancellationException
@@ -64,6 +65,9 @@ object LyricsStore {
         val quality: LyricQuality = LyricQuality.EMPTY,
         val source: String = "none",
         val snapshot: Snapshot? = null,
+        /** 当前曲目全部可选轨道;lines 始终为选中轨道正文,预览与全屏共用 */
+        val tracks: List<LyricTrack> = emptyList(),
+        val selectedTrackId: String? = null,
     )
 
     val state = mutableStateOf(State())
@@ -79,6 +83,58 @@ object LyricsStore {
 
     /** 已同步的登录态代次;与 BiliAuth.authEpoch 不一致说明登录态变了 */
     private var lastSeenAuthEpoch: Int = BiliAuth.authEpoch
+
+    /**
+     * 用户选过的轨道偏好(内存,不落盘):切歌后新曲有同类型轨道时沿用,
+     * 没有则回该曲默认(B站 ai-zh 优先、解灰原文)。解灰记
+     * original/translation/roma,B站记 lan(人工中文按 zh 家族匹配)。
+     */
+    private var preferredJiehuiKind: String? = null
+    private var preferredBiliLan: String? = null
+
+    /** 按偏好/默认从结果里挑选中轨道;无轨道返回 null */
+    private fun chooseTrack(result: LyricResult, isJiehui: Boolean): LyricTrack? {
+        val tracks = result.tracks
+        if (tracks.isEmpty()) return null
+        if (isJiehui) {
+            preferredJiehuiKind?.let { pref -> tracks.firstOrNull { it.id == pref }?.let { return it } }
+        } else {
+            preferredBiliLan?.let { pref ->
+                tracks.firstOrNull { it.id == pref }?.let { return it }
+                if (pref.startsWith("zh")) {
+                    tracks.firstOrNull { it.id.startsWith("zh") }?.let { return it }
+                }
+            }
+        }
+        return tracks.firstOrNull { it.id == result.defaultTrackId } ?: tracks.first()
+    }
+
+    /** 结果 -> 状态:lines 取选中轨道,两处 UI 只读这一份,天然同步 */
+    private fun stateOf(
+        key: String, result: LyricResult, isJiehui: Boolean, snapshot: Snapshot?,
+    ): State {
+        val chosen = chooseTrack(result, isJiehui)
+        return State(
+            key = key,
+            lines = chosen?.lines ?: result.lines,
+            loading = false,
+            quality = result.quality,
+            source = result.source,
+            snapshot = snapshot,
+            tracks = result.tracks,
+            selectedTrackId = chosen?.id,
+        )
+    }
+
+    /** 全屏页右上角切换轨道:只改共享状态,播放页预览行立即同步 */
+    fun selectTrack(trackId: String) {
+        val cur = state.value
+        val chosen = cur.tracks.firstOrNull { it.id == trackId } ?: return
+        if (chosen.id == cur.selectedTrackId) return
+        val isJiehui = currentTrack?.isJiehui ?: (cur.snapshot?.source == "jiehui")
+        if (isJiehui) preferredJiehuiKind = chosen.id else preferredBiliLan = chosen.id
+        state.value = cur.copy(lines = chosen.lines, selectedTrackId = chosen.id)
+    }
 
     /** 歌词缓存条目(带质量/TTL,含空结果负缓存) */
     private data class CacheEntry(val result: LyricResult, val expiresAt: Long)
@@ -233,13 +289,16 @@ object LyricsStore {
         // 缓存里已有更好结果也显示不出来
         val cacheKey = cacheKeyFor(track, key)
         cacheGet(cacheKey)?.let { cached ->
-            if (cur.key != key || cur.snapshot != snapshot || cur.lines != cached.lines ||
-                cur.quality != cached.quality || cur.loading
+            val cachedState = stateOf(key, cached, track.isJiehui, snapshot)
+            if (cur.key != key || cur.snapshot != snapshot || cur.lines != cachedState.lines ||
+                cur.quality != cached.quality || cur.loading ||
+                cur.selectedTrackId != cachedState.selectedTrackId ||
+                cur.tracks != cached.tracks
             ) {
                 generation++
                 job?.cancel()
                 job = null
-                state.value = State(key, cached.lines, false, cached.quality, cached.source, snapshot)
+                state.value = cachedState
             }
             return
         }
@@ -262,6 +321,8 @@ object LyricsStore {
             quality = if (sameIdentity) cur.quality else LyricQuality.EMPTY,
             source = if (sameIdentity) cur.source else "none",
             snapshot = snapshot,
+            tracks = if (sameIdentity) cur.tracks else emptyList(),
+            selectedTrackId = if (sameIdentity) cur.selectedTrackId else null,
         )
         job = scope.launch {
             try {
@@ -277,8 +338,7 @@ object LyricsStore {
                     if (gen == generation && state.value.key == key &&
                         snapshotOf(currentTrack) == snapshot
                     ) {
-                        state.value =
-                            State(key, result.lines, false, result.quality, result.source, snapshot)
+                        state.value = stateOf(key, result, track.isJiehui, snapshot)
                     }
                 }
             } catch (e: CancellationException) {

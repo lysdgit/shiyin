@@ -29,6 +29,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -649,6 +651,10 @@ fun FullLyrics(nav: NavHostController) {
     val lyricsState = LyricsStore.state.value
     val lyrics = if (lyricsState.key == lyricsKey) lyricsState.lines else emptyList()
     val lyricsLoading = lyricsState.key == lyricsKey && lyricsState.loading
+    // 可选轨道与选中项(共享状态):右上角切换后播放页预览行同步同一语言
+    val lyricTracks = if (lyricsState.key == lyricsKey) lyricsState.tracks else emptyList()
+    val selectedTrackId = if (lyricsState.key == lyricsKey) lyricsState.selectedTrackId else null
+    var langMenuOpen by remember(lyricsKey) { mutableStateOf(false) }
     val listState = rememberLazyListState()
     // 手动滑动后暂停自动滚动几秒,避免和用户抢滚动(Spotify 式)
     var autoScrollPausedUntil by remember { mutableStateOf(0L) }
@@ -672,8 +678,9 @@ fun FullLyrics(nav: NavHostController) {
 
     // 初次定位:歌词一就绪就无动画跳到当前行(上部约 1/3 处),不被
     // 手动暂停状态挡住;之后交给自动跟随。解灰/B站共用同一逻辑
-    LaunchedEffect(lyricsKey, lyrics.isEmpty()) {
-        if (lyrics.isEmpty() || initialLocatedKey == lyricsKey) return@LaunchedEffect
+    val locateKey = "$lyricsKey|$selectedTrackId"
+    LaunchedEffect(locateKey, lyrics.isEmpty()) {
+        if (lyrics.isEmpty() || initialLocatedKey == locateKey) return@LaunchedEffect
         val pos = PlayerBus.controller?.currentPosition ?: position
         position = pos
         var idx = -1
@@ -686,7 +693,7 @@ fun FullLyrics(nav: NavHostController) {
         } finally {
             programmaticScroll = false
         }
-        initialLocatedKey = lyricsKey
+        initialLocatedKey = locateKey
     }
 
     LaunchedEffect(Unit) {
@@ -723,7 +730,7 @@ fun FullLyrics(nav: NavHostController) {
         idx
     }
     LaunchedEffect(currentLyric) {
-        if (currentLyric >= 0 && initialLocatedKey == lyricsKey &&
+        if (currentLyric >= 0 && initialLocatedKey == locateKey &&
             System.currentTimeMillis() >= autoScrollPausedUntil
         ) {
             // 当前行滚到列表上部约 1/3 处,上下都有上下文
@@ -791,6 +798,43 @@ fun FullLyrics(nav: NavHostController) {
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+                // 右上角语言选择:多于一条轨道才显示(B站各语言字幕 /
+                // 解灰原文·翻译·罗马音);切换写共享 LyricsStore,
+                // 播放页封面下预览行立即同步同一语言
+                if (lyricTracks.size > 1) {
+                    Box {
+                        TextButton(onClick = { langMenuOpen = true }) {
+                            Text(
+                                lyricTracks.firstOrNull { it.id == selectedTrackId }?.label
+                                    ?: "语言",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = langMenuOpen,
+                            onDismissRequest = { langMenuOpen = false },
+                        ) {
+                            lyricTracks.forEach { option ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (option.id == selectedTrackId) {
+                                                "✓ ${option.label}"
+                                            } else {
+                                                option.label
+                                            }
+                                        )
+                                    },
+                                    onClick = {
+                                        langMenuOpen = false
+                                        LyricsStore.selectTrack(option.id)
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
             // 歌词主体

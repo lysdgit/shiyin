@@ -4,6 +4,7 @@ import com.shiyin.player.data.Galbum
 import com.shiyin.player.data.LyricLine
 import com.shiyin.player.data.LyricQuality
 import com.shiyin.player.data.LyricResult
+import com.shiyin.player.data.LyricTrack
 import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.PageRef
 import com.shiyin.player.data.Track
@@ -1013,39 +1014,41 @@ object BiliApi {
         } else {
             listOf(false to false, true to false, false to true)
         }
-        var bestFallback: LyricResult? = null
-        var bestFallbackRank = Int.MAX_VALUE
+        // 保留全部可用轨道(供全屏页右上角切换语言):跨组合合并、按 lan
+        // 去重,正文逐条 fetchBody(含时长合理性校验),无 URL 占位已过滤。
+        // 已登录且还没拿到 ai-zh 时继续换组合找(人工/其他只作兜底,降级
+        // 质量短 TTL);拿到 ai-zh 或未登录拿到中文即停,避免无谓重试。
+        val collected = LinkedHashMap<String, LyricTrack>()
+        var collectedNeedLogin = false
+        fun buildResult(): LyricResult? {
+            if (collected.isEmpty()) return null
+            val tracks = collected.values.sortedBy { priority(it.id) }
+            val def = tracks.first()
+            val (quality, source) = qualityOf(def.id, collectedNeedLogin)
+            return LyricResult(def.lines, quality, source, tracks, def.id)
+        }
         for ((wbi, loginOnly) in combos) {
             // 中途登录态变化(含 -101 markExpired):本轮结果作废,
             // LyricsStore 收到通知后会按新登录态重载
             if (BiliAuth.authEpoch != epochAtStart) return LyricResult.EMPTY
             val (subs, needLogin, _) = tryList(wbi, loginOnly)
+            if (needLogin) collectedNeedLogin = true
             val candidates = subs
                 .filter { !it.s("subtitle_url").isNullOrBlank() }
                 .sortedBy { priority(it.s("lan") ?: "") }
             var aiZhBodyFailed = false
             for (pick in candidates) {
-                val lan = pick.s("lan") ?: ""
+                val lan = (pick.s("lan") ?: "").trim()
+                if (lan.isEmpty() || collected.containsKey(lan)) continue
                 val lines = fetchBody(pick)
                 if (lines.isEmpty()) {
                     if (lan.startsWith("ai-zh")) aiZhBodyFailed = true
-                    continue // 某个 URL 过期/失败就换下一个候选
+                    continue // 某个 URL 过期/正文不合理就换下一条轨道
                 }
-                val (quality, source) = qualityOf(lan, needLogin)
-                val result = LyricResult(lines, quality, source)
-                // 已登录只有 ai-zh 正文算终止,人工只作兜底继续试;
-                // 未登录拿到中文即终止(再试也拿不到 AI 字幕)
-                if (lan.startsWith("ai-zh") || (!loggedInAtStart && lan.startsWith("zh"))) {
-                    cacheResult(result)
-                    return result
-                }
-                if (priority(lan) < bestFallbackRank) {
-                    bestFallback = result
-                    bestFallbackRank = priority(lan)
-                }
-                break // 本组合最高优先级候选已拿到,换下一组合继续找 ai-zh
+                val label = pick.s("lan_doc")?.trim()?.takeIf { it.isNotBlank() } ?: lan
+                collected[lan] = LyricTrack(lan, label, lines)
             }
-            if (aiZhBodyFailed) {
+            if (aiZhBodyFailed && collected.keys.none { it.startsWith("ai-zh") }) {
                 // ai-zh 正文 URL 过期/失败:同组合重新拉列表拿新 URL 再试一次
                 val (subs2, _, _) = tryList(wbi, loginOnly)
                 val aiPicks = subs2.filter {
@@ -1053,22 +1056,26 @@ object BiliApi {
                         !it.s("subtitle_url").isNullOrBlank()
                 }
                 for (pick in aiPicks) {
+                    val lan = (pick.s("lan") ?: "").trim()
+                    if (lan.isEmpty() || collected.containsKey(lan)) continue
                     val lines = fetchBody(pick)
                     if (lines.isNotEmpty()) {
-                        val result = LyricResult(lines, LyricQuality.FULL, "bili-ai-zh")
-                        cacheResult(result)
-                        return result
+                        val label = pick.s("lan_doc")?.trim()?.takeIf { it.isNotBlank() } ?: lan
+                        collected[lan] = LyricTrack(lan, label, lines)
                     }
                 }
             }
+            val hasAiZh = collected.keys.any { it.startsWith("ai-zh") }
+            val hasZh = collected.keys.any { it.startsWith("zh") }
+            if (hasAiZh || (!loggedInAtStart && hasZh)) break
             // need_login_subtitle=true 且未登录:AI 字幕不会下发,别无谓重试;
             // 已登录则继续换组合(可能是 buvid 干扰导致登录态没被识别)
             if (!loggedInAtStart && needLogin) break
         }
         // 空结果不进内层缓存(LyricsStore 有 45s 负缓存),降级兜底短 TTL
-        val fallback = bestFallback ?: return LyricResult.EMPTY
-        cacheResult(fallback)
-        return fallback
+        val result = buildResult() ?: return LyricResult.EMPTY
+        cacheResult(result)
+        return result
     }
     /* ---------------- 粘贴文本解析 ---------------- */
 
