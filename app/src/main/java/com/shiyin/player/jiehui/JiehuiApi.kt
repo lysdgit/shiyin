@@ -19,6 +19,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
 import java.net.URLEncoder
@@ -688,14 +689,91 @@ object JiehuiApi {
      * 音质沿用现有设置:low=128K / standard=192K / high=320K / lossless=无损(br=2000)。
      * retry=true 时带 retry=1 让服务端丢弃缓存重新探测(播放失败重试用)。
      */
+    private fun brOf(quality: String): String = when (quality) {
+        "low" -> "128"
+        "standard" -> "192"
+        "lossless" -> "2000"
+        else -> "320"
+    }
+
     fun streamUrl(songId: Long, quality: String, retry: Boolean = false): String {
-        val br = when (quality) {
-            "low" -> "128"
-            "standard" -> "192"
-            "lossless" -> "2000"
-            else -> "320"
-        }
-        val base = "$BASE/meting/?type=url&id=$songId&br=$br&stream=1"
+        val base = "$BASE/meting/?type=url&id=$songId&br=${brOf(quality)}&stream=1"
         return if (retry) "$base&retry=1" else base
+    }
+
+    /* ---------------- 已解析播放地址缓存(只缓存地址,不缓存音频) ---------------- */
+
+    private data class ResolvedUrl(val url: String, val expiresAt: Long)
+
+    /**
+     * songId|br -> 已解析地址(meting 302 的 Location,stream=1 时为站内代理地址)。
+     * 歌单循环播放时命中缓存直接打开代理地址,不再每次请求 meting 重新取链;
+     * 音频本身不落盘、不占本地空间。地址内含的真实直链可能带时效签名,
+     * 故只缓存 30 分钟,播放失败重试(force)时立即失效并带 retry=1 重新解析。
+     */
+    private val resolvedUrlCache = ConcurrentHashMap<String, ResolvedUrl>()
+    private const val RESOLVED_URL_TTL_MS = 30 * 60 * 1000L
+
+    /** 不跟随重定向的客户端:只拿 meting 的 302 Location,不下载音频正文 */
+    private val noRedirectHttp: OkHttpClient by lazy {
+        BiliApi.http.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    fun invalidateResolvedUrl(songId: Long, quality: String) {
+        resolvedUrlCache.remove("$songId|${brOf(quality)}")
+    }
+
+    /**
+     * 解析可直接播放的地址:先查缓存,未命中才请求 meting 拿 302 Location 并缓存。
+     * force=true(播放失败重试)先失效旧地址,再带 retry=1 让服务端重新探测。
+     * 解析不到 Location(无音源 404 / 网络异常)时回退返回 meting 地址本身且不缓存,
+     * 交给播放器按原有路径打开并走失败重试/跳曲逻辑,不改变失败语义。
+     * 阻塞调用:只在播放器 DataSource 线程或 IO 线程使用。
+     */
+    fun resolveStreamUrl(songId: Long, quality: String, force: Boolean = false): String {
+        if (songId <= 0) return streamUrl(songId, quality, retry = force)
+        val key = "$songId|${brOf(quality)}"
+        if (force) {
+            resolvedUrlCache.remove(key)
+        } else {
+            resolvedUrlCache[key]?.let { hit ->
+                if (System.currentTimeMillis() < hit.expiresAt) return hit.url
+                resolvedUrlCache.remove(key, hit)
+            }
+        }
+        val meting = streamUrl(songId, quality, retry = force)
+        val resolved = try {
+            val req = Request.Builder().url(meting)
+                .header("User-Agent", BiliApi.UA)
+                .header("Accept", "*/*")
+                .build()
+            noRedirectHttp.newCall(req).execute().use { resp ->
+                if (resp.code in intArrayOf(301, 302, 303, 307, 308)) {
+                    resp.header("Location")?.takeIf { it.isNotBlank() }?.let { loc ->
+                        when {
+                            loc.startsWith("http://") || loc.startsWith("https://") -> loc
+                            loc.startsWith("/") -> BASE + loc
+                            else -> "$BASE/$loc"
+                        }
+                    }
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (resolved == null) return meting
+        if (resolvedUrlCache.size > 256) {
+            val now = System.currentTimeMillis()
+            resolvedUrlCache.entries.removeIf { it.value.expiresAt <= now }
+            if (resolvedUrlCache.size > 256) resolvedUrlCache.clear()
+        }
+        resolvedUrlCache[key] =
+            ResolvedUrl(resolved, System.currentTimeMillis() + RESOLVED_URL_TTL_MS)
+        return resolved
     }
 }
