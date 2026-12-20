@@ -182,7 +182,14 @@ fun FullPlayer(nav: NavHostController) {
     val lyrics = if (lyricsState.key == lyricsKey) lyricsState.lines else emptyList()
     val lyricsLoading = lyricsState.key == lyricsKey && lyricsState.loading
 
-    LaunchedEffect(lyricsKey) { LyricsStore.ensure(track) }
+    // key 含 cid;cid/bvid/aid/p 任一变化(补全纠正、切分P)都重新 ensure,
+    // 不能只看 key 时同 key 换 cid 仍显示旧字幕
+    LaunchedEffect(lyricsKey, track?.cid, track?.bvid, track?.aid, track?.p) {
+        // 进度立即与控制器对齐,不能清零等轮询(预览行会短暂按旧/零进度选行)
+        position = PlayerBus.controller?.currentPosition ?: 0L
+        duration = PlayerBus.controller?.duration?.coerceAtLeast(0) ?: 0L
+        LyricsStore.ensure(track)
+    }
 
     // 当前歌词行:最后一行 fromMs <= 播放位置
     val currentLyric = if (lyrics.isEmpty()) -1 else {
@@ -627,11 +634,38 @@ fun FullLyrics(nav: NavHostController) {
     val listState = rememberLazyListState()
     // 手动滑动后暂停自动滚动几秒,避免和用户抢滚动(Spotify 式)
     var autoScrollPausedUntil by remember { mutableStateOf(0L) }
+    // 程序滚动(初次定位/自动跟随)不能被误判为手动滑动而暂停自动滚动
+    var programmaticScroll by remember { mutableStateOf(false) }
+    // 本曲目是否已做过进入定位(歌词异步加载完也要补定位一次)
+    var initialLocatedKey by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(lyricsKey) {
+    LaunchedEffect(lyricsKey, track?.cid, track?.bvid, track?.aid, track?.p) {
+        // 进入全屏页立即与控制器进度对齐:此前 position 从 0 开始等 300ms
+        // 轮询,又 scrollToItem(0),播放到一半点开歌词停在最开始
+        position = PlayerBus.controller?.currentPosition ?: 0L
+        duration = PlayerBus.controller?.duration?.coerceAtLeast(0) ?: 0L
         LyricsStore.ensure(track)
         autoScrollPausedUntil = 0L
-        runCatching { listState.scrollToItem(0) }
+        initialLocatedKey = null
+    }
+
+    // 初次定位:歌词一就绪就无动画跳到当前行(上部约 1/3 处),不被
+    // 手动暂停状态挡住;之后交给自动跟随。解灰/B站共用同一逻辑
+    LaunchedEffect(lyricsKey, lyrics.isEmpty()) {
+        if (lyrics.isEmpty() || initialLocatedKey == lyricsKey) return@LaunchedEffect
+        val pos = PlayerBus.controller?.currentPosition ?: position
+        position = pos
+        var idx = -1
+        for (i in lyrics.indices) {
+            if (lyrics[i].fromMs <= pos) idx = i else break
+        }
+        programmaticScroll = true
+        try {
+            runCatching { listState.scrollToItem(maxOf(0, idx - 3)) }
+        } finally {
+            programmaticScroll = false
+        }
+        initialLocatedKey = lyricsKey
     }
 
     LaunchedEffect(Unit) {
@@ -648,7 +682,9 @@ fun FullLyrics(nav: NavHostController) {
     // 用户拖动列表(isScrollInProgress 且非程序滚动)时,暂停自动滚动 4 秒
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
-            if (scrolling) autoScrollPausedUntil = System.currentTimeMillis() + 4000
+            if (scrolling && !programmaticScroll) {
+                autoScrollPausedUntil = System.currentTimeMillis() + 4000
+            }
         }
     }
 
@@ -660,10 +696,17 @@ fun FullLyrics(nav: NavHostController) {
         idx
     }
     LaunchedEffect(currentLyric) {
-        if (currentLyric >= 0 && System.currentTimeMillis() >= autoScrollPausedUntil) {
+        if (currentLyric >= 0 && initialLocatedKey == lyricsKey &&
+            System.currentTimeMillis() >= autoScrollPausedUntil
+        ) {
             // 当前行滚到列表上部约 1/3 处,上下都有上下文
-            runCatching {
-listState.animateScrollToItem(maxOf(0, currentLyric - 3))
+            programmaticScroll = true
+            try {
+                runCatching {
+                    listState.animateScrollToItem(maxOf(0, currentLyric - 3))
+                }
+            } finally {
+                programmaticScroll = false
             }
         }
     }

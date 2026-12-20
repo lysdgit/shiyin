@@ -54,6 +54,8 @@ object PlayerBus {
     val sleepUntil = mutableStateOf<Long?>(null)
     private var sleepJob: Job? = null
     private var coverVerifyJob: Job? = null
+    /** 单曲播放/播放全部的在途任务:连点时取消旧的,慢的不能后完成抢播串台 */
+    private var playJob: Job? = null
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -281,14 +283,33 @@ object PlayerBus {
             addToQueueOnly(listOf(track))
             return
         }
-        scope.launch {
+        playJob?.cancel()
+        playJob = scope.launch {
             val t = ensureMeta(track)
             val q = AppStore.queue.value
             val existing = q.tracks.indexOfFirst { it.key == t.key }
             if (existing >= 0) {
-                // 队列里旧条目封面缺失/是错图、刚核对修正:回写队列,播放页大封面随之更新
-                if (!t.cover.isNullOrBlank() && q.tracks[existing].cover != t.cover) {
-                    syncStore(q.tracks.mapIndexed { i, old -> if (i == existing) t else old }, q.index)
+                // 队列旧条目与刚补全的元信息合并回写:cid/pages/bvid/aid 必须
+                // 同步(旧逻辑只在封面变化时整条替换,封面没变时旧错 cid 一直
+                // 留在队列里,字幕按错 cid 请求就会串台),标题等展示字段保留旧的
+                val old = q.tracks[existing]
+                val merged = old.copy(
+                    bvid = t.bvid ?: old.bvid,
+                    aid = t.aid ?: old.aid,
+                    cid = t.cid ?: old.cid,
+                    pages = t.pages ?: old.pages,
+                    pagesCount = t.pagesCount,
+                    cover = t.cover?.takeIf { it.isNotBlank() } ?: old.cover,
+                )
+                if (merged != old) {
+                    syncStore(q.tracks.mapIndexed { i, o -> if (i == existing) merged else o }, q.index)
+                    // 时间线里旧 MediaItem 的占位 URI 还带旧 cid,同步替换,
+                    // 否则播放的音频与字幕请求的 cid 不是同一个分P
+                    if (existing < c.mediaItemCount &&
+                        (merged.cid != old.cid || merged.bvid != old.bvid)
+                    ) {
+                        c.replaceMediaItem(existing, mediaItemFor(merged))
+                    }
                 }
                 c.seekTo(existing, 0)
                 c.prepare()
@@ -336,7 +357,8 @@ object PlayerBus {
             syncStore(tracks, startIndex)
             return
         }
-        scope.launch {
+        playJob?.cancel()
+        playJob = scope.launch {
             val ready = ensureAll(tracks)
             if (ready.isEmpty()) return@launch
             val idx = startIndex.coerceIn(0, ready.size - 1)
@@ -392,6 +414,10 @@ object PlayerBus {
             pagesCount = 1,
             pages = null,
         )
+        // 先同步队列再动时间线:transition 回调读队列定位曲目,顺序反了
+        // 会按旧分P记历史/核对封面,字幕 key 也晚一拍才变
+        val newTracks = q.tracks.toMutableList().also { it[index] = newTrack }
+        syncStore(newTracks, q.index)
         c.removeMediaItem(index)
         c.addMediaItems(index, listOf(mediaItemFor(newTrack)))
         if (index == q.index) {
@@ -399,8 +425,6 @@ object PlayerBus {
             c.prepare()
             c.play()
         }
-        val newTracks = q.tracks.toMutableList().also { it[index] = newTrack }
-        syncStore(newTracks, q.index)
     }
 
     fun toggleMode() {

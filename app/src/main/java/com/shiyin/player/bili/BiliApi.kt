@@ -540,6 +540,16 @@ object BiliApi {
             withLogin(mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/")),
         )
         val d = res.o("data") ?: throw IOException("获取视频信息失败")
+        // 归属校验:返回的 bvid/aid 与请求不一致说明存量条目 id 对不上,
+        // 绝不能拿它的 cid/pages 去配当前视频(字幕/playurl 会串到别的视频)
+        val respBvid = d.s("bvid")?.trim()
+        val respAid = d.l("aid")
+        if (!bvid.isNullOrBlank() && !respBvid.isNullOrBlank() && respBvid != bvid.trim()) {
+            throw IOException("视频信息归属不一致")
+        }
+        if (bvid.isNullOrBlank() && aid != null && aid > 0 && respAid != null && respAid > 0 && respAid != aid) {
+            throw IOException("视频信息归属不一致")
+        }
         val pages = d.a("pages")?.items().orEmpty().mapIndexed { idx, pg ->
             PageRef(
                 p = pg.i("p") ?: (idx + 1),
@@ -547,7 +557,7 @@ object BiliApi {
                 duration = pg.dur(),
                 cid = pg.l("cid") ?: 0,
             )
-        }
+        }.filter { it.cid > 0 }.distinctBy { it.p }
         val info = VideoInfo(
             bvid = d.s("bvid") ?: bvid ?: "",
             aid = d.l("aid") ?: aid ?: 0,
@@ -773,7 +783,7 @@ object BiliApi {
     suspend fun getSubtitlesResult(track: Track): LyricResult {
         if (track.isJiehui) return LyricResult.EMPTY
         val meta = ensureMeta(track)
-        val bvid = meta.bvid ?: return LyricResult.EMPTY
+        val bvid = meta.bvid?.trim()?.takeIf { it.isNotBlank() } ?: return LyricResult.EMPTY
         val cid = meta.cid?.takeIf { it > 0 } ?: return LyricResult.EMPTY
         val epochAtStart = BiliAuth.authEpoch
         val loggedInAtStart = BiliAuth.isLoggedIn
@@ -820,6 +830,16 @@ object BiliApi {
             )
             if (cookie.isNotBlank()) headers["cookie"] = cookie
             val data = getBili(url, headers).o("data")
+            // 归属校验:player/v2 以 cid 为准,bvid 与 cid 不配对时 B站可能
+            // 返回 cid 所属视频的字幕。响应里 bvid/cid/aid 任一与请求不一致
+            // 就整表丢弃(宁可无字幕,绝不显示别的视频的字幕)
+            val respBvid = data?.s("bvid")?.trim()
+            val respCid = data?.l("cid")
+            val respAid = data?.l("aid")
+            val mismatch = (!respBvid.isNullOrBlank() && respBvid != bvid) ||
+                (respCid != null && respCid > 0 && respCid != cid) ||
+                (meta.aid != null && meta.aid > 0 && respAid != null && respAid > 0 && respAid != meta.aid)
+            if (mismatch) return Triple(emptyList(), false, -999)
             val subs = data?.o("subtitle")?.a("subtitles")?.items().orEmpty()
             val needLoginRaw = (data?.o("need_login_subtitle") as? JsonPrimitive)?.content
             val needLogin = needLoginRaw == "true" || needLoginRaw == "1"
@@ -1167,7 +1187,10 @@ object BiliApi {
         // 已有分P表时 cid 以分P表为准:旧 cid 可能是别的分P的,拿去请求
         // 字幕/playurl 会拿到错分P或空结果
         track.pages?.takeIf { it.isNotEmpty() }?.let { pages ->
-            val pg = pages.getOrNull(track.p.coerceIn(1, pages.size) - 1)
+            // 按 p 精确匹配,不能按下标取:分P表可能不完整/乱序,下标法会
+            // 拿错分P的 cid;也绝不能把越界 p 钳到最后一P。匹配不到就
+            // 落到下面查 videoInfo 权威分P表
+            val pg = pages.firstOrNull { it.p == track.p }
             if (pg != null && pg.cid > 0) {
                 return if (track.cid == pg.cid) track else track.copy(cid = pg.cid)
             }
@@ -1176,17 +1199,21 @@ object BiliApi {
         return try {
             val info = videoInfo(track.bvid, track.aid)
             val pages = info.pages
-            val p = track.p.coerceIn(1, if (pages.isEmpty()) 1 else pages.size)
-            val pg = pages.getOrNull(p - 1)
+            // 按 p 精确匹配权威分P表;p 越界/匹配不到时 cid 置空(无字幕),
+            // 绝不钳到最后一P、也不拿 P1 的 info.cid 或存量旧 cid 兜底,
+            // 否则字幕会串成别的分P。仅单P(p=1 且无分P表)用 info.cid
+            val pg = pages.firstOrNull { it.p == track.p }
+            val resolvedCid = pg?.cid?.takeIf { it > 0 }
+                ?: if (track.p <= 1) info.cid.takeIf { it > 0 } else null
             track.copy(
-                bvid = track.bvid ?: info.bvid,
-                aid = track.aid ?: info.aid,
+                bvid = info.bvid.takeIf { it.isNotBlank() } ?: track.bvid,
+                aid = info.aid.takeIf { it > 0 } ?: track.aid,
                 author = track.author.ifBlank { info.author },
                 cover = track.cover ?: info.cover,
                 duration = track.duration.takeIf { it > 0 } ?: (pg?.duration ?: info.duration),
                 pagesCount = if (pages.size > 1) pages.size else 1,
-                cid = pg?.cid?.takeIf { it > 0 } ?: track.cid ?: info.cid,
-                pages = track.pages ?: pages.takeIf { it.size > 1 },
+                cid = resolvedCid,
+                pages = pages.takeIf { it.size > 1 },
             )
         } catch (e: CancellationException) {
             throw e
