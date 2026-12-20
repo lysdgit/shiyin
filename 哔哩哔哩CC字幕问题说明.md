@@ -140,9 +140,29 @@ fix-1 推演:ai-zh 经 WBI 文件名验证单组合采信并立即 break,默认�
 - **人工字幕通道确认**:zh-Hans 经 WBI 单组合采信进切换列表,内容与纪录片主题吻合。
 - **模拟还发现一处模拟器自身 bug**(fetch_body 未规范化协议相对路径 URL),修复后与 App 的 `httpsUrl` 行为对齐——App 侧无此问题。
 
-**验证脚本(已入仓库 `scripts/` 目录):**
+**验证脚本(已入仓库 `scripts/` 目录,共三个):**
 
-- `scripts/bili-subtitle-probe.py`——四组合矩阵实测:对指定视频逐一请求字幕接口,输出各组合轨道、文件名归属判定、正文指纹对比。登录态从环境变量读(`SESSDATA=...` 或 `COOKIE=...`),不落盘。第六节的实测数据全部由它产出。
-- `scripts/bili-subtitle-simulate.py`——App 链路模拟器:严格镜像 App 代码链(ownershipOf 硬拦截 + `defaultConfirmed && !pending` break + confirmedTracks 三层确认),输出 App 最终显示什么(默认轨道/质量/右上角按钮/切换列表)。第七节的模拟结果由它产出,请求层复用 probe 脚本保证与实测同一数据源。
+三个脚本分工不同:第一个是日常快速查单个视频字幕的工具,后两个是字幕串台问题的实测与模拟验证工具。登录态都只在本机使用、不落盘(除第一个脚本显式 `--save-cookie` 外),不要把 Cookie 发给任何人。
 
-用法:`SESSDATA='...' python3 scripts/bili-subtitle-probe.py <BV号>...` 与 `python3 scripts/bili-subtitle-simulate.py <BV号>...`(登录态从环境变量读,cookie 不落盘)。
+1. `scripts/bili-cc-subtitle-test.py`——扫码登录字幕查询(日常测试用)
+   - 做什么:传入一个 BV 号,查这个视频正确的 CC/AI 字幕:打印标题、aid、cid、可用字幕轨道(语言),优先选 ai-zh,其次中文 CC,打印字幕正文前 10 句。用来快速确认「这个视频到底有没有字幕、字幕是什么」。
+   - 登录方式:不用手写 Cookie。不传 `--cookie` 时自动走 B站扫码登录(与 App 设置页相同的官方 passport 二维码接口),用 B站 App 扫码确认后自动拿到登录 Cookie 继续查;AI 字幕(ai-zh)需要登录,UP主上传的人工 CC 未登录也能查。
+   - 依赖:`pip install requests`(必需);`pip install qrcode`(可选,装了在终端直接显示二维码,不装则打印登录链接并尝试打开浏览器)。
+   - 用法:
+     - `python scripts/bili-cc-subtitle-test.py BV1xxxxxxxxx` —— 自动扫码登录后查询
+     - `python scripts/bili-cc-subtitle-test.py BV1xxxxxxxxx --p 2` —— 查第 2P
+     - `python scripts/bili-cc-subtitle-test.py BV1xxxxxxxxx --no-login` —— 不登录,只测人工 CC
+     - `python scripts/bili-cc-subtitle-test.py BV1xxxxxxxxx --cookie "SESSDATA=..; bili_jct=..; DedeUserID=.."` —— 手动传 Cookie
+     - 首次扫码加 `--save-cookie cookie.txt` 可把 Cookie 存本地文件,下次 `--cookie-file cookie.txt` 复用免扫码;默认不落盘、不打印 Cookie 明文。
+
+2. `scripts/bili-subtitle-probe.py`——四组合矩阵实测(查接口错映射用)
+   - 做什么:对指定视频逐一请求 App 使用的四种接口组合(已登录:老接口/WBI 签名 × buvid Cookie/仅登录 Cookie;未登录三组合),输出各组合返回的字幕轨道、AI 字幕文件名归属判定(文件名是否以当前视频 aid+cid 开头、是否带别人的编号即错映射)、正文行数/时间跨度/首行,以及跨组合正文指纹是否一致。第六节的实测数据全部由它产出,用来坐实「错映射来自哪个接口、文件名硬校验是否成立」。
+   - 登录方式:从环境变量读,不扫码、不落盘:`SESSDATA='你的SESSDATA值'` 或传完整 Cookie 串 `COOKIE='SESSDATA=xxx; bili_jct=yyy'`。不设环境变量则未登录跑(只能测人工字幕与无字幕情况)。
+   - 依赖:无第三方依赖,Python 3 标准库即可。
+   - 用法:`SESSDATA='...' python3 scripts/bili-subtitle-probe.py <BV号>...`(可传多个 BV 号;不传则默认测 BV1fUUWzqE33 与 BV1wgpy69Ekz)。
+
+3. `scripts/bili-subtitle-simulate.py`——App 链路模拟器(验证修复逻辑用)
+   - 做什么:严格镜像 App 的字幕确认链路(ownershipOf 文件名硬拦截 + `defaultConfirmed && !pending` 提前 break + confirmedTracks 三层确认:文件名验证优先 → 严格多数 → 单组合 WBI 人工),对指定视频跑完整请求流程,输出 App 最终会显示什么:默认轨道、质量等级、右上角语言按钮是否出现及切换列表、接口请求次数。第七节的模拟结果由它产出,用来在装新版前预判修复逻辑对某个视频的处理结果。请求层复用 probe 脚本(同目录加载),保证与实测同一数据源,两个脚本需放在同一目录。
+   - 登录方式:同 probe,从环境变量 `SESSDATA` / `COOKIE` 读,不落盘。
+   - 依赖:无第三方依赖,Python 3 标准库即可。
+   - 用法:`SESSDATA='...' python3 scripts/bili-subtitle-simulate.py <BV号>...`(可传多个 BV 号;不传则默认测本文四个实测视频)。

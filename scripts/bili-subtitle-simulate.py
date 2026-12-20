@@ -11,10 +11,24 @@ import hashlib
 import os
 import sys
 
-from subtitle_test import (  # 复用请求层,保证与实测同一数据源
-    UA, MIXIN_TAB, http_get, get_wbi_keys, get_buvid, wbi_sign,
-    video_info, fetch_body, normalize_url,
-)
+# 复用 probe 脚本的请求层,保证与实测同一数据源。
+# probe 文件名带连字符不能直接 import,用 importlib 按同目录路径加载。
+import importlib.util as _ilu
+import pathlib as _pl
+_spec = _ilu.spec_from_file_location(
+    "bili_subtitle_probe",
+    _pl.Path(__file__).with_name("bili-subtitle-probe.py"))
+_probe = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_probe)
+UA = _probe.UA
+MIXIN_TAB = _probe.MIXIN_TAB
+http_get = _probe.http_get
+get_wbi_keys = _probe.get_wbi_keys
+get_buvid = _probe.get_buvid
+wbi_sign = _probe.wbi_sign
+video_info = _probe.video_info
+fetch_body = _probe.fetch_body
+normalize_url = _probe.normalize_url
 
 COMBOS_LOGGED_IN = [  # (wbi, loginOnly)
     (True, False), (False, False), (True, True), (False, True),

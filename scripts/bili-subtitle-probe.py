@@ -2,8 +2,8 @@
 """B站 CC/AI 字幕链路实测脚本(fix-1 修复验证)
 
 用法:
-    SESSDATA='你的SESSDATA值' python3 subtitle_test.py BV1fUUWzqE33 BV1wgpy69Ekz
-    # 也可以传完整 cookie 串: COOKIE='SESSDATA=xxx; bili_jct=yyy' python3 subtitle_test.py ...
+    SESSDATA='你的SESSDATA值' python3 scripts/bili-subtitle-probe.py BV1fUUWzqE33 BV1wgpy69Ekz
+    # 也可以传完整 cookie 串: COOKIE='SESSDATA=xxx; bili_jct=yyy' python3 scripts/bili-subtitle-probe.py ...
 
 验证目标:
   1. AI 字幕文件名是否真的以 <aid><cid> 开头(硬校验基石假设)
@@ -67,8 +67,8 @@ def get_buvid():
     """获取匿名 buvid cookie(App 搜索必带,字幕组合也带)"""
     try:
         d = http_get("https://api.bilibili.com/x/frontend/finger/spi",
-                     headers={"User-Agent": UA,
-                              "Referer": "https://www.bilibili.com/"})
+                     extra_headers={"User-Agent": UA,
+                                    "Referer": "https://www.bilibili.com/"})
         b3 = d["data"]["b_3"]
         b4 = d["data"].get("b_4", "")
         return f"buvid3={b3}; buvid4={b4}"
