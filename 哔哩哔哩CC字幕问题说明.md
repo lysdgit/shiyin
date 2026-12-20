@@ -140,4 +140,9 @@ fix-1 推演:ai-zh 经 WBI 文件名验证单组合采信并立即 break,默认�
 - **人工字幕通道确认**:zh-Hans 经 WBI 单组合采信进切换列表,内容与纪录片主题吻合。
 - **模拟还发现一处模拟器自身 bug**(fetch_body 未规范化协议相对路径 URL),修复后与 App 的 `httpsUrl` 行为对齐——App 侧无此问题。
 
-模拟器:`/home/li/dev/simulate_app.py`(请求层复用 subtitle_test.py,保证与实测同一数据源)。
+**验证脚本(已入仓库 `scripts/` 目录):**
+
+- `scripts/bili-subtitle-probe.py`——四组合矩阵实测:对指定视频逐一请求字幕接口,输出各组合轨道、文件名归属判定、正文指纹对比。登录态从环境变量读(`SESSDATA=...` 或 `COOKIE=...`),不落盘。第六节的实测数据全部由它产出。
+- `scripts/bili-subtitle-simulate.py`——App 链路模拟器:严格镜像 App 代码链(ownershipOf 硬拦截 + `defaultConfirmed && !pending` break + confirmedTracks 三层确认),输出 App 最终显示什么(默认轨道/质量/右上角按钮/切换列表)。第七节的模拟结果由它产出,请求层复用 probe 脚本保证与实测同一数据源。
+
+用法:`SESSDATA='...' python3 scripts/bili-subtitle-probe.py <BV号>...` 与 `python3 scripts/bili-subtitle-simulate.py <BV号>...`(登录态从环境变量读,cookie 不落盘)。
