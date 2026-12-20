@@ -99,11 +99,10 @@ object LyricsStore {
         if (isJiehui) {
             preferredJiehuiKind?.let { pref -> tracks.firstOrNull { it.id == pref }?.let { return it } }
         } else {
+            // 只沿用完全相同的 lan:此前 zh 家族模糊匹配会让选过人工
+            // 中文的偏好在新视频上压过默认 ai-zh,显示的不是首选字幕
             preferredBiliLan?.let { pref ->
                 tracks.firstOrNull { it.id == pref }?.let { return it }
-                if (pref.startsWith("zh")) {
-                    tracks.firstOrNull { it.id.startsWith("zh") }?.let { return it }
-                }
             }
         }
         return tracks.firstOrNull { it.id == result.defaultTrackId } ?: tracks.first()
@@ -191,7 +190,8 @@ object LyricsStore {
 
     /** 缓存键:B站带登录态代次,登录/退出/过期后旧结果自然失效;解灰只带歌曲 id */
     private fun cacheKeyFor(track: Track, key: String): String =
-        if (track.isJiehui) key else "$key|e${BiliAuth.authEpoch}"
+        // v2:字幕双组合确认上线前的缓存结果一律失效,不沿用旧错字幕
+        if (track.isJiehui) key else "v2:$key|e${BiliAuth.authEpoch}"
 
     /**
      * 登录/退出/过期/换号:清 B站字幕缓存、取消在途请求、清当前 B站状态
