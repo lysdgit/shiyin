@@ -138,10 +138,15 @@ object LyricsStore {
     fun keyOf(track: Track?): String? {
         val t = track ?: return null
         return if (t.isJiehui) {
-            t.songId?.let { "jiehui:$it" }
+            t.songId?.takeIf { it > 0 }?.let { "jiehui:$it" }
         } else {
-            val id = t.bvid?.takeIf { it.isNotBlank() } ?: t.aid?.let { "av$it" }
-            id?.let { "bili:$it:p${t.p}" }
+            // key 必须含 cid:同 bvid 同分P但 cid 不同(旧队列/歌单存量错 cid、
+            // ensureMeta 补全/纠正 cid 前后)是两个不同的字幕对象,旧 key 不含
+            // cid 会命中上一份状态/缓存,把别的分P甚至别的视频字幕显示出来。
+            // cid 未知记 c0,补全后 key 变化自然触发重载,绝不沿用旧结果。
+            val id = t.bvid?.trim()?.takeIf { it.isNotBlank() }
+                ?: t.aid?.takeIf { it > 0 }?.let { "av$it" }
+            id?.let { "bili:$it:p${t.p.coerceAtLeast(1)}:c${t.cid?.takeIf { c -> c > 0 } ?: 0}" }
         }
     }
 
@@ -216,7 +221,7 @@ object LyricsStore {
                 // 由登录态变化重载接管;解灰结果与登录态无关,照常写入
                 if (track.isJiehui || BiliAuth.authEpoch == epochAtStart) {
                     cachePut(cacheKey, result)
-                    if (gen == generation && state.value.key == key) {
+                    if (gen == generation && state.value.key == key && keyOf(currentTrack) == key) {
                         state.value = State(key, result.lines, false, result.quality, result.source)
                     }
                 }
@@ -225,7 +230,7 @@ object LyricsStore {
             } catch (_: Exception) {
                 if (track.isJiehui || BiliAuth.authEpoch == epochAtStart) {
                     cachePut(cacheKey, LyricResult.EMPTY) // 45s 负缓存,重进歌词页不重复全量请求
-                    if (gen == generation && state.value.key == key) {
+                    if (gen == generation && state.value.key == key && keyOf(currentTrack) == key) {
                         state.value = State(key, emptyList(), loading = false)
                     }
                 }
