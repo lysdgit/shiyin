@@ -177,18 +177,27 @@ fun FullPlayer(nav: NavHostController) {
     var downloadProgress by remember { mutableStateOf<Pair<Long, Long?>?>(null) }
     // 歌词/字幕统一状态(LyricsStore):与全屏歌词页共用同一份,
     // 解灰走解灰站歌词、B站走 CC 字幕,切歌不残留、不串台
-    val lyricsKey = LyricsStore.keyOf(track)
+    // 队列条目必须与控制器实际播放的 mediaId 一致才显示字幕:
+    // 播放全部/切分P等操作中队列先更新、时间线晚一拍时,按队列曲目
+    // 显示字幕会与正在播的音频串台,此时宁可先无字幕
+    val controllerMediaId = PlayerBus.controller?.currentMediaItem?.mediaId
+    val identityOk = controllerMediaId == null || track == null ||
+        controllerMediaId == track.key
+    val lyricsKey = if (identityOk) LyricsStore.keyOf(track) else null
     val lyricsState = LyricsStore.state.value
     val lyrics = if (lyricsState.key == lyricsKey) lyricsState.lines else emptyList()
     val lyricsLoading = lyricsState.key == lyricsKey && lyricsState.loading
 
     // key 含 cid;cid/bvid/aid/p 任一变化(补全纠正、切分P)都重新 ensure,
     // 不能只看 key 时同 key 换 cid 仍显示旧字幕
-    LaunchedEffect(lyricsKey, track?.cid, track?.bvid, track?.aid, track?.p) {
-        // 进度立即与控制器对齐,不能清零等轮询(预览行会短暂按旧/零进度选行)
-        position = PlayerBus.controller?.currentPosition ?: 0L
-        duration = PlayerBus.controller?.duration?.coerceAtLeast(0) ?: 0L
-        LyricsStore.ensure(track)
+    LaunchedEffect(lyricsKey, track?.cid, track?.bvid, track?.aid, track?.p, controllerMediaId) {
+        // 进度立即与控制器对齐,不能清零等轮询(预览行会短暂按旧/零进度选行);
+        // 身份不一致时进度归零,不拿上一首的进度给这首选行
+        position = if (identityOk) PlayerBus.controller?.currentPosition ?: 0L else 0L
+        duration = if (identityOk) {
+            PlayerBus.controller?.duration?.coerceAtLeast(0) ?: 0L
+        } else 0L
+        LyricsStore.ensure(if (identityOk) track else null)
     }
 
     // 当前歌词行:最后一行 fromMs <= 播放位置
@@ -204,8 +213,14 @@ fun FullPlayer(nav: NavHostController) {
         while (true) {
             val c = PlayerBus.controller
             if (c != null && !dragging) {
-                position = c.currentPosition
-                duration = c.duration.coerceAtLeast(0)
+                // 控制器与队列曲目不一致的瞬间不采进度,避免旧进度选行串台
+                val qNow = AppStore.queue.value
+                if (c.currentMediaItem?.mediaId ==
+                    qNow.tracks.getOrNull(qNow.index)?.key
+                ) {
+                    position = c.currentPosition
+                    duration = c.duration.coerceAtLeast(0)
+                }
             }
             delay(300)
         }
@@ -627,7 +642,10 @@ fun FullLyrics(nav: NavHostController) {
     var dragging by remember { mutableStateOf(false) }
     var dragPos by remember { mutableFloatStateOf(0f) }
     // 与播放页预览行共用同一份统一歌词状态(LyricsStore),两边永远一致
-    val lyricsKey = LyricsStore.keyOf(track)
+    val controllerMediaId = PlayerBus.controller?.currentMediaItem?.mediaId
+    val identityOk = controllerMediaId == null || track == null ||
+        controllerMediaId == track.key
+    val lyricsKey = if (identityOk) LyricsStore.keyOf(track) else null
     val lyricsState = LyricsStore.state.value
     val lyrics = if (lyricsState.key == lyricsKey) lyricsState.lines else emptyList()
     val lyricsLoading = lyricsState.key == lyricsKey && lyricsState.loading
@@ -639,12 +657,15 @@ fun FullLyrics(nav: NavHostController) {
     // 本曲目是否已做过进入定位(歌词异步加载完也要补定位一次)
     var initialLocatedKey by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(lyricsKey, track?.cid, track?.bvid, track?.aid, track?.p) {
+    LaunchedEffect(lyricsKey, track?.cid, track?.bvid, track?.aid, track?.p, controllerMediaId) {
         // 进入全屏页立即与控制器进度对齐:此前 position 从 0 开始等 300ms
-        // 轮询,又 scrollToItem(0),播放到一半点开歌词停在最开始
-        position = PlayerBus.controller?.currentPosition ?: 0L
-        duration = PlayerBus.controller?.duration?.coerceAtLeast(0) ?: 0L
-        LyricsStore.ensure(track)
+        // 轮询,又 scrollToItem(0),播放到一半点开歌词停在最开始;
+        // 身份不一致时进度归零,不拿上一首的进度选行
+        position = if (identityOk) PlayerBus.controller?.currentPosition ?: 0L else 0L
+        duration = if (identityOk) {
+            PlayerBus.controller?.duration?.coerceAtLeast(0) ?: 0L
+        } else 0L
+        LyricsStore.ensure(if (identityOk) track else null)
         autoScrollPausedUntil = 0L
         initialLocatedKey = null
     }
@@ -672,8 +693,14 @@ fun FullLyrics(nav: NavHostController) {
         while (true) {
             val c = PlayerBus.controller
             if (c != null && !dragging) {
-                position = c.currentPosition
-                duration = c.duration.coerceAtLeast(0)
+                // 控制器与队列曲目不一致的瞬间不采进度,避免旧进度选行串台
+                val qNow = AppStore.queue.value
+                if (c.currentMediaItem?.mediaId ==
+                    qNow.tracks.getOrNull(qNow.index)?.key
+                ) {
+                    position = c.currentPosition
+                    duration = c.duration.coerceAtLeast(0)
+                }
             }
             delay(300)
         }

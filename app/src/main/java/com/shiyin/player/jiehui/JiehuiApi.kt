@@ -709,10 +709,10 @@ object JiehuiApi {
      * songId|br -> 已解析地址(meting 302 的 Location,stream=1 时为站内代理地址)。
      * 歌单循环播放时命中缓存直接打开代理地址,不再每次请求 meting 重新取链;
      * 音频本身不落盘、不占本地空间。地址内含的真实直链可能带时效签名,
-     * 故只缓存 30 分钟,播放失败重试(force)时立即失效并带 retry=1 重新解析。
+     * 缓存 2 小时,播放失败重试(force)时立即失效并带 retry=1 重新解析。
      */
     private val resolvedUrlCache = ConcurrentHashMap<String, ResolvedUrl>()
-    private const val RESOLVED_URL_TTL_MS = 30 * 60 * 1000L
+    private const val RESOLVED_URL_TTL_MS = 2 * 60 * 60 * 1000L
 
     /** 不跟随重定向的客户端:只拿 meting 的 302 Location,不下载音频正文 */
     private val noRedirectHttp: OkHttpClient by lazy {

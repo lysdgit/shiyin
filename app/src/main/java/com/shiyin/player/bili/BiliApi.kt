@@ -581,7 +581,7 @@ object BiliApi {
 
     /**
      * playurl 解析 DASH 音频流。注意:不能带 buvid cookie,否则 412 风控;登录 Cookie 可带(解锁更高码率)。
-     * 只缓存已解析直链地址(不缓存音频):按 bvid+cid+音质+登录态缓存 30 分钟,
+     * 只缓存已解析直链地址(不缓存音频):按 bvid+cid+音质+登录态缓存 2 小时,
      * 歌单循环播放不重复请求 playurl;force = true 先失效旧地址再重新解析(403 重试用)。
      */
     private val audioMutex = Mutex()
@@ -616,7 +616,7 @@ object BiliApi {
             }
             if (url.isNullOrEmpty()) throw IOException("该视频没有可用的音频流")
             val out = AudioSrc(httpsUrl(url)!!, kind, bandwidth)
-            cacheSet(key, out, 30 * 60 * 1000)
+            cacheSet(key, out, 2 * 60 * 60 * 1000)
             out
         }
 
@@ -780,6 +780,44 @@ object BiliApi {
      */
     suspend fun getSubtitles(track: Track): List<LyricLine> = getSubtitlesResult(track).lines
 
+    /** 经 videoInfo 权威分P表校验后的分P身份(bvid/aid/cid/分P时长) */
+    data class ValidatedPart(val bvid: String, val aid: Long, val cid: Long, val durationSec: Int)
+
+    /**
+     * 校验/纠正 cid 归属:存量歌单/队列的 cid 可能缺失(c0)、是别的分P的、
+     * 甚至是别的视频的(ensureMeta 带分P表时只按表取 cid,不验表归属;
+     * ensureMeta 失败时原样返回旧 cid)。此前字幕按 ensureMeta 给的 cid
+     * 直接请求,只靠 player/v2 响应里的 bvid/cid/aid 字段做归属校验,
+     * 响应不带这些字段时校验落空,错 cid 的字幕就会串台显示。
+     * 这里以 videoInfo 的权威分P表为准:优先按 p 取 cid(与标题/分P一致),
+     * p 匹配不到但 cid 在表内则按 cid 所在分P,p 与 cid 都对不上返回 null。
+     * 校验本身失败(网络/风控)也返回 null:身份不确定宁可无字幕。
+     * 播放器解析音频时同样走这里,保证音频与字幕永远是同一分P。
+     */
+    suspend fun validatedPart(bvid: String?, aid: Long?, p: Int, cid: Long?): ValidatedPart? {
+        if (bvid.isNullOrBlank() && (aid == null || aid <= 0)) return null
+        val info = try {
+            videoInfo(bvid?.trim()?.takeIf { it.isNotBlank() }, aid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
+        val canonBvid = info.bvid.trim().takeIf { it.isNotBlank() } ?: return null
+        val pgByP = info.pages.firstOrNull { it.p == p }
+        val pgByCid = cid?.takeIf { it > 0 }?.let { c -> info.pages.firstOrNull { it.cid == c } }
+        val chosen = pgByP ?: pgByCid
+        val resolvedCid = chosen?.cid?.takeIf { it > 0 }
+            ?: if (p <= 1) info.cid.takeIf { it > 0 } else null
+            ?: return null
+        return ValidatedPart(
+            bvid = canonBvid,
+            aid = info.aid,
+            cid = resolvedCid,
+            durationSec = chosen?.duration?.takeIf { it > 0 } ?: info.duration,
+        )
+    }
+
     /**
      * 带质量版:已登录以拿到 ai-zh 正文为终止条件,人工/其他字幕只作降级
      * 兜底继续换组合重试;降级结果短 TTL 缓存,不能永久挡住 AI 字幕。
@@ -789,8 +827,13 @@ object BiliApi {
     suspend fun getSubtitlesResult(track: Track): LyricResult {
         if (track.isJiehui) return LyricResult.EMPTY
         val meta = ensureMeta(track)
-        val bvid = meta.bvid?.trim()?.takeIf { it.isNotBlank() } ?: return LyricResult.EMPTY
-        val cid = meta.cid?.takeIf { it > 0 } ?: return LyricResult.EMPTY
+        // 身份校验前置到查缓存之前:错 cid 时先纠正到本分P的 cid,
+        // 校验不过直接无字幕,绝不拿错 cid 请求/命中旧缓存串台
+        val validated = validatedPart(meta.bvid, meta.aid, meta.p, meta.cid)
+            ?: return LyricResult.EMPTY
+        val bvid = validated.bvid
+        val cid = validated.cid
+        val partDurationSec = validated.durationSec
         val epochAtStart = BiliAuth.authEpoch
         val loggedInAtStart = BiliAuth.isLoggedIn
         // 缓存键带登录态代次:登录/退出/过期后旧结果自然失效
@@ -826,7 +869,7 @@ object BiliApi {
                 "https://api.bilibili.com/x/player/v2?bvid=${encodeParam(bvid)}&cid=$cid"
             } else {
                 val params = mutableMapOf("bvid" to bvid, "cid" to cid.toString())
-                meta.aid?.takeIf { it > 0 }?.let { params["aid"] = it.toString() }
+                validated.aid.takeIf { it > 0 }?.let { params["aid"] = it.toString() }
                 "https://api.bilibili.com/x/player/wbi/v2?${wbiSign(params, getWbiKeys())}"
             }
             val cookie = if (loginOnly) BiliAuth.cookieHeader() else cookieHeader()
@@ -844,7 +887,7 @@ object BiliApi {
             val respAid = data?.l("aid")
             val mismatch = (!respBvid.isNullOrBlank() && respBvid != bvid) ||
                 (respCid != null && respCid > 0 && respCid != cid) ||
-                (meta.aid != null && meta.aid > 0 && respAid != null && respAid > 0 && respAid != meta.aid)
+                (validated.aid > 0 && respAid != null && respAid > 0 && respAid != validated.aid)
             if (mismatch) return Triple(emptyList(), false, -999)
             val subs = data?.o("subtitle")?.a("subtitles")?.items().orEmpty()
             val needLoginRaw = (data?.o("need_login_subtitle") as? JsonPrimitive)?.content
@@ -937,7 +980,7 @@ object BiliApi {
             } catch (_: Exception) {
                 emptyList()
             }
-            return body.mapNotNull { b ->
+            val lines = body.mapNotNull { b ->
                 val text = decodeEntities(b.s("content")).trim()
                 if (text.isEmpty()) null
                 else LyricLine(
@@ -946,6 +989,20 @@ object BiliApi {
                     text = text,
                 )
             }.sortedBy { it.fromMs }
+            // 时长合理性校验:字幕末行远超本分P时长(或首行就在视频结束
+            // 之后)说明正文不是这个分P的(B站返回错正文/候选串了),
+            // 整份丢弃换下一个候选,全丢弃则无字幕,绝不显示错字幕。
+            // 容差取 15 秒与时长的 10% 较大者,兼容片尾字幕略超与
+            // 分P时长字段本身的小误差
+            if (lines.isNotEmpty() && partDurationSec > 0) {
+                val durMs = partDurationSec * 1000L
+                val toleranceMs = maxOf(15_000L, durMs / 10)
+                val lastMs = lines.maxOf { maxOf(it.fromMs, it.toMs) }
+                if (lastMs > durMs + toleranceMs || lines.first().fromMs > durMs + 15_000L) {
+                    return emptyList()
+                }
+            }
+            return lines
         }
 
         // 重试矩阵:(老接口/wbi) × (带 buvid/只带登录 Cookie);

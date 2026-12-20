@@ -32,12 +32,38 @@ import kotlinx.coroutines.launch
  */
 object LyricsStore {
 
+    /**
+     * 请求时曲目身份快照:结果写入前与当前曲目严格比对。
+     * key 只含 bvid+分P+cid,同 key 但 aid 不同、或 cid 未知(c0)时
+     * 补全前后身份已变,旧请求晚返回不能凭 key 相同就写回来。
+     */
+    data class Snapshot(
+        val source: String,
+        val songId: Long?,
+        val bvid: String?,
+        val aid: Long?,
+        val p: Int,
+        val cid: Long?,
+    )
+
+    fun snapshotOf(track: Track?): Snapshot? = track?.let {
+        Snapshot(
+            source = it.source,
+            songId = it.songId,
+            bvid = it.bvid?.trim()?.takeIf { b -> b.isNotBlank() },
+            aid = it.aid?.takeIf { a -> a > 0 },
+            p = it.p.coerceAtLeast(1),
+            cid = it.cid?.takeIf { c -> c > 0 },
+        )
+    }
+
     data class State(
         val key: String? = null,
         val lines: List<LyricLine> = emptyList(),
         val loading: Boolean = false,
         val quality: LyricQuality = LyricQuality.EMPTY,
         val source: String = "none",
+        val snapshot: Snapshot? = null,
     )
 
     val state = mutableStateOf(State())
@@ -127,7 +153,7 @@ object LyricsStore {
         job?.cancel()
         job = null
         if (track == null) return
-        state.value = State(keyOf(track), emptyList(), loading = false)
+        state.value = State(keyOf(track), emptyList(), loading = false, snapshot = snapshotOf(track))
         ensure(track)
     }
 
@@ -148,6 +174,25 @@ object LyricsStore {
                 ?: t.aid?.takeIf { it > 0 }?.let { "av$it" }
             id?.let { "bili:$it:p${t.p.coerceAtLeast(1)}:c${t.cid?.takeIf { c -> c > 0 } ?: 0}" }
         }
+    }
+
+    /**
+     * 播放转场时同步身份:当前状态/在途请求与实际播放曲目不一致就
+     * 立即清空并取消旧请求(不主动加载,UI 打开时 ensure 再拉)。
+     * 自动下一首、恢复队列、切分P中间转场、队列与时间线短暂不一致
+     * 时,旧字幕一刻都不残留;登录态变化重载的 currentTrack 也不会
+     * 停留在上一首。身份一致(封面替换/音质重建同曲目)则不动。
+     */
+    fun invalidateUnless(track: Track?) {
+        val snap = snapshotOf(track)
+        if (snap != null && snap == snapshotOf(currentTrack) &&
+            state.value.snapshot == snap
+        ) return
+        currentTrack = track
+        generation++
+        job?.cancel()
+        job = null
+        state.value = State(keyOf(track), emptyList(), loading = false, snapshot = snap)
     }
 
     /** 确保当前曲目的歌词已加载;同 key 已加载/加载中不重复请求 */
@@ -176,39 +221,47 @@ object LyricsStore {
                 job?.cancel()
                 job = null
                 if (state.value.key == key) {
-                    state.value = State(key, emptyList(), loading = false)
+                    state.value =
+                        State(key, emptyList(), loading = false, snapshot = snapshotOf(track))
                 }
             }
         }
+        val snapshot = snapshotOf(track)
         val cur = state.value
-        if (cur.key == key && cur.loading && job?.isActive == true) return
+        if (cur.key == key && cur.snapshot == snapshot && cur.loading && job?.isActive == true) return
         // 先查缓存再判提前返回:旧逻辑同 key 空/降级状态会挡住缓存命中,
         // 缓存里已有更好结果也显示不出来
         val cacheKey = cacheKeyFor(track, key)
         cacheGet(cacheKey)?.let { cached ->
-            if (cur.key != key || cur.lines != cached.lines ||
+            if (cur.key != key || cur.snapshot != snapshot || cur.lines != cached.lines ||
                 cur.quality != cached.quality || cur.loading
             ) {
                 generation++
                 job?.cancel()
                 job = null
-                state.value = State(key, cached.lines, false, cached.quality, cached.source)
+                state.value = State(key, cached.lines, false, cached.quality, cached.source, snapshot)
             }
             return
         }
         // 正在显示完整结果且缓存已过期/被淘汰:不重复请求
-        if (cur.key == key && cur.lines.isNotEmpty() && cur.quality == LyricQuality.FULL) return
+        if (cur.key == key && cur.snapshot == snapshot &&
+            cur.lines.isNotEmpty() && cur.quality == LyricQuality.FULL
+        ) return
         // 降级/空结果缓存已过期(负缓存冷却结束)才走到这里重新请求升级;
         // 同曲重载时保留现有降级歌词显示,切歌则先清空绝不残留上一首
         val epochAtStart = BiliAuth.authEpoch
         val gen = ++generation
         job?.cancel()
+        // 同 key 且同快照才保留现有降级歌词;身份变了(cid 补全/aid 纠正)
+        // 一律先清空,绝不拿旧身份的结果顶替显示
+        val sameIdentity = cur.key == key && cur.snapshot == snapshot
         state.value = State(
             key = key,
-            lines = if (cur.key == key) cur.lines else emptyList(),
+            lines = if (sameIdentity) cur.lines else emptyList(),
             loading = true,
-            quality = if (cur.key == key) cur.quality else LyricQuality.EMPTY,
-            source = if (cur.key == key) cur.source else "none",
+            quality = if (sameIdentity) cur.quality else LyricQuality.EMPTY,
+            source = if (sameIdentity) cur.source else "none",
+            snapshot = snapshot,
         )
         job = scope.launch {
             try {
@@ -221,8 +274,11 @@ object LyricsStore {
                 // 由登录态变化重载接管;解灰结果与登录态无关,照常写入
                 if (track.isJiehui || BiliAuth.authEpoch == epochAtStart) {
                     cachePut(cacheKey, result)
-                    if (gen == generation && state.value.key == key && keyOf(currentTrack) == key) {
-                        state.value = State(key, result.lines, false, result.quality, result.source)
+                    if (gen == generation && state.value.key == key &&
+                        snapshotOf(currentTrack) == snapshot
+                    ) {
+                        state.value =
+                            State(key, result.lines, false, result.quality, result.source, snapshot)
                     }
                 }
             } catch (e: CancellationException) {
@@ -230,8 +286,10 @@ object LyricsStore {
             } catch (_: Exception) {
                 if (track.isJiehui || BiliAuth.authEpoch == epochAtStart) {
                     cachePut(cacheKey, LyricResult.EMPTY) // 45s 负缓存,重进歌词页不重复全量请求
-                    if (gen == generation && state.value.key == key && keyOf(currentTrack) == key) {
-                        state.value = State(key, emptyList(), loading = false)
+                    if (gen == generation && state.value.key == key &&
+                        snapshotOf(currentTrack) == snapshot
+                    ) {
+                        state.value = State(key, emptyList(), loading = false, snapshot = snapshot)
                     }
                 }
             }

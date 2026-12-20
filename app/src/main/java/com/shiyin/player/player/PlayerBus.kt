@@ -110,6 +110,16 @@ object PlayerBus {
                 val idx = controller?.currentMediaItemIndex ?: -1
                 AppStore.queue.value = AppStore.queue.value.copy(index = idx)
                 AppStore.saveQueue()
+                // 字幕身份与实际播放曲目对齐:队列条目与时间线 mediaId
+                // 对不上(切分P中间转场、队列/时间线短暂不一致)或已切到
+                // 下一首时立即清空旧字幕并取消旧请求,不等 UI 打开才发现
+                val qNow = AppStore.queue.value
+                val trackNow = qNow.tracks.getOrNull(idx)
+                LyricsStore.invalidateUnless(
+                    if (trackNow != null && mediaItem != null &&
+                        trackNow.key == mediaItem.mediaId
+                    ) trackNow else null
+                )
                 // 听歌记录:转场只登记待记候选,真正播放起来才落历史(见
                 // armPendingHistory)。恢复队列的 seek、暂停时选中曲目、
                 // 播放失败跳曲都不会误记;暂停后继续播放无新候选,不重复记。
@@ -302,7 +312,9 @@ object PlayerBus {
         val uri = Uri.parse("shiyin://track").buildUpon()
             .appendQueryParameter("source", track.source)
             .appendQueryParameter("songId", (track.songId ?: 0L).toString())
-            .appendQueryParameter("bvid", track.bvid ?: "")
+            .appendQueryParameter("bvid", track.bvid?.trim() ?: "")
+            .appendQueryParameter("aid", (track.aid ?: 0L).toString())
+            .appendQueryParameter("p", track.p.coerceAtLeast(1).toString())
             .appendQueryParameter("cid", (track.cid ?: 0L).toString())
             .appendQueryParameter("q", q)
             .build()
