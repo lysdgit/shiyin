@@ -1038,7 +1038,16 @@ object BiliApi {
         //    严格多数(>半数且>=2),1:1/2:2 平局整轨丢弃,不赌。
         // 3) 人工轨道单组合只认 WBI 签名接口的结果;未签名老接口
         //    单独给的人工字幕同样可能是错映射,不采信。
-        // 返回 null=硬拒绝,true=文件名归属已验证,false=未验证。
+        // 三态契约(调用方据此分流):
+        //   null  = 硬拒绝,连正文都不拉:host 不是 B站 CDN,或 ai-zh
+        //          文件名是 <aid><cid> 命名但编号不是本视频——这是确凿的
+        //          错映射(2026-12 真接口实测:错映射 URL 全部带别人的
+        //          aid+cid 前缀,见 哔哩哔哩CC字幕问题说明.md 实测记录)
+        //   true  = 文件名归属已验证,单组合即可采信(仅 ai-zh:
+        //          实测 <aid><cid> 命名规律只对中文 AI 字幕成立)
+        //   false = 无从验证(人工字幕 hash 名;其他语言 AI 字幕也是
+        //          纯 hash 命名——BV1NtJB6TEkE 实测 7 条外语 AI 轨道
+        //          内容正确但文件名无编号):走双组合/严格多数确认通道
         fun ownershipOf(lan: String, rawUrl: String?): Boolean? {
             val url = httpsUrl(rawUrl) ?: return null
             val host = url.substringAfter("://", "").substringBefore("/")
@@ -1050,6 +1059,10 @@ object BiliApi {
                 .removeSuffix(".json")
             val isAi = lan.startsWith("ai-") || url.contains("/ai_subtitle/")
             if (!isAi) return false
+            // 文件名 <aid><cid> 规律只对 ai-zh 成立(实测):其他语言
+            // AI 字幕是纯 hash 命名,无编号可校验——返回 false 走
+            // 双组合确认通道(误判只会拒绝不放行,安全)
+            if (!lan.startsWith("ai-zh")) return false
             if (validated.aid <= 0) return false
             val expected = "${validated.aid}$cid"
             return when {
@@ -1182,11 +1195,18 @@ object BiliApi {
             }
             // 默认轨道已确认即可停:已登录认 ai-zh(文件名归属验证
             // 通过的单组合也算确认),未登录认人工中文;只拿到未经
-            // 确认的 ai-zh 必须继续换组合交叉验证
+            // 确认的 ai-zh 必须继续换组合交叉验证。
+            // 但还有已观察未确认的轨道(如无文件名归属的外语 AI
+            // 轨道,需双组合确认)时不提前停——它们要进切换列表,
+            // 继续到下一组合补第二个观察(BV1NtJB6TEkE:8 条 AI
+            // 轨道,前三个组合内确认完即停,第四个组合不再请求)
             val confirmed = confirmedTracks()
-            val aiZhConfirmed = confirmed.any { it.id.startsWith("ai-zh") }
-            val zhConfirmed = confirmed.any { it.id.startsWith("zh") }
-            if (aiZhConfirmed || (!loggedInAtStart && zhConfirmed)) break
+            val confirmedIds = confirmed.map { it.id }.toSet()
+            val aiZhConfirmed = confirmedIds.any { it.startsWith("ai-zh") }
+            val zhConfirmed = confirmedIds.any { it.startsWith("zh") }
+            val defaultConfirmed = aiZhConfirmed || (!loggedInAtStart && zhConfirmed)
+            val pending = observations.keys.any { it !in confirmedIds }
+            if (defaultConfirmed && !pending) break
             // need_login_subtitle=true 且未登录:AI 字幕不会下发,别无谓重试;
             // 已登录则继续换组合(可能是 buvid 干扰导致登录态没被识别)
             if (!loggedInAtStart && needLogin && observations.isEmpty()) break
