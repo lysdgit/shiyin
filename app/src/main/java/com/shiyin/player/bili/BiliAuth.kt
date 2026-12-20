@@ -117,7 +117,7 @@ object BiliAuth {
         account.value = null
         expired.value = false
         prefs?.edit()?.clear()?.apply()
-        BiliApi.cacheDelPrefix("sub:")
+        BiliApi.cacheDelPrefix("sub")
         if (wasLoggedIn) notifyAuthChanged()
     }
 
@@ -127,7 +127,7 @@ object BiliAuth {
         cookie = ""
         expired.value = true
         prefs?.edit()?.remove(KEY_COOKIE)?.apply()
-        BiliApi.cacheDelPrefix("sub:")
+        BiliApi.cacheDelPrefix("sub")
         notifyAuthChanged()
     }
 
@@ -135,7 +135,7 @@ object BiliAuth {
         cookie = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
         expired.value = false
         prefs?.edit()?.putString(KEY_COOKIE, cookie)?.apply()
-        BiliApi.cacheDelPrefix("sub:")
+        BiliApi.cacheDelPrefix("sub")
         notifyAuthChanged()
     }
 

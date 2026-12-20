@@ -853,12 +853,12 @@ object BiliApi {
         fun cacheResult(result: LyricResult) {
             // 请求中途登录态变化:结果不写新登录态的缓存
             if (BiliAuth.authEpoch != epochAtStart) return
-            val ttl = if (result.quality == LyricQuality.FULL) {
-                30 * 60 * 1000L
-            } else {
-                3 * 60 * 1000L
+            // 只缓存完整结果:降级/未确认结果若进内层缓存,切走再切回
+            // 也会被旧降级结果挡住、不会重新拉取确认(LyricsStore 的
+            // 降级缓存会在切歌时清掉,内层不能再留一份)
+            if (result.quality == LyricQuality.FULL) {
+                cacheSet(cacheKey, result, 30 * 60 * 1000L)
             }
-            cacheSet(cacheKey, result, ttl)
         }
 
         // 返回字幕列表 + need_login_subtitle(AI 字幕需登录才下发) + 错误码
@@ -1016,39 +1016,100 @@ object BiliApi {
         // 重试矩阵:(老接口/wbi) × (带 buvid/只带登录 Cookie);
         // 已登录四组合全试,wbi+loginOnly 为新增组合;
         // 未登录三组合,loginOnly 即无 cookie,用来绕开 buvid 风控
+        // WBI 签名接口优先:未签名老接口是已知会间歇性返回别的视频
+        // 字幕的入口(yt-dlp 等公开报告),只能作交叉验证的后备组合,
+        // 不能排第一先入为主。注意四个组合最终都打到同一套后端,
+        // 并非真正独立信源,双组合一致只能挡瞬时随机错映射,挡不住
+        // 后端对某 cid 的确定性错映射——那靠下面的文件名归属校验。
         val combos = if (loggedInAtStart) {
-            listOf(false to false, true to false, false to true, true to true)
+            listOf(true to false, false to false, true to true, false to true)
         } else {
-            listOf(false to false, true to false, false to true)
+            listOf(true to false, false to false, false to true)
         }
-        // 保留全部可用轨道(供全屏页右上角切换语言),但每条轨道必须经
-        // 两个不同组合(老接口 aid+cid / wbi bvid+cid / 登录 Cookie 变体)
-        // 返回一致正文才采信:B站 player/v2 后端偶发把别的视频的
-        // ai-zh 字幕 URL 映射回来(响应 bvid/cid/aid 仍是本视频、时长
-        // 校验也挡不住更短的错字幕),此前首个组合拿到 ai-zh 就停、
-        // 还按 FULL 长缓存,错字幕会被放大显示很久。两个组合正文
-        // 指纹一致才算确认;始终只有一个组合返回的轨道宁可丢弃
-        // (无字幕),绝不显示未经确认的字幕。
-        data class Observation(val combo: Int, val track: LyricTrack, val fingerprint: String)
+        // 保留全部可用轨道(供全屏页右上角切换语言)。归属确认分三层:
+        // 1) AI 字幕文件名归属校验(最硬):aisubtitle 的 AI 字幕文件
+        //    名以 <aid><cid> 开头(公开样本与 Folia 等项目均如此校验),
+        //    错映射回来的别的视频字幕文件名带的是别人的 aid+cid,
+        //    前缀对不上直接丢弃、连正文都不拉;前缀对上即归属确凿,
+        //    单组合即可采信,不必等双确认(也避免第二组合被风控时
+        //    明明拿对了却显示无字幕)。
+        // 2) 文件名无归属信息(人工字幕 hash 名、AI 轨道异常命名):
+        //    正文指纹经 >=2 个组合一致才确认;出现冲突指纹时要求
+        //    严格多数(>半数且>=2),1:1/2:2 平局整轨丢弃,不赌。
+        // 3) 人工轨道单组合只认 WBI 签名接口的结果;未签名老接口
+        //    单独给的人工字幕同样可能是错映射,不采信。
+        // 返回 null=硬拒绝,true=文件名归属已验证,false=未验证。
+        fun ownershipOf(lan: String, rawUrl: String?): Boolean? {
+            val url = httpsUrl(rawUrl) ?: return null
+            val host = url.substringAfter("://", "").substringBefore("/")
+                .substringBefore(":").lowercase()
+            if (!(host == "hdslb.com" || host.endsWith(".hdslb.com") ||
+                    host.endsWith(".bilibili.com"))
+            ) return null
+            val base = url.substringBefore("?").substringAfterLast("/")
+                .removeSuffix(".json")
+            val isAi = lan.startsWith("ai-") || url.contains("/ai_subtitle/")
+            if (!isAi) return false
+            if (validated.aid <= 0) return false
+            val expected = "${validated.aid}$cid"
+            return when {
+                base.startsWith(expected) -> true
+                // 数字开头说明是 <aid><cid> 命名但不是本视频:错映射
+                base.firstOrNull()?.isDigit() == true -> null
+                else -> false
+            }
+        }
+        data class Observation(
+            val combo: Int,
+            val wbi: Boolean,
+            val validated: Boolean,
+            val track: LyricTrack,
+            val fingerprint: String,
+        )
         val observations = LinkedHashMap<String, MutableList<Observation>>()
         var collectedNeedLogin = false
         fun fingerprintOf(lines: List<LyricLine>): String {
             val raw = buildString {
                 append(lines.size).append('|')
-                for (l in lines) append(l.fromMs).append(':').append(l.text).append('\n')
+                for (l in lines) {
+                    append(l.fromMs).append('-').append(l.toMs)
+                        .append(':').append(l.text).append('\n')
+                }
             }
             return md5(raw)
         }
         fun confirmedTracks(): List<LyricTrack> = observations.values.mapNotNull { obs ->
-            // 同一指纹被 >=2 个不同组合返回才确认;取该指纹的正文。
-            // 人工轨道(非 ai-*)是静态文件、错映射报告集中在 AI 字幕,
-            // 且无冲突观察时单组合也可采信,避免 wbi 被风控时人工
-            // 中文整条丢失;AI 轨道严格要求双组合一致。
-            val agreed = obs.groupBy { it.fingerprint }.values
-                .firstOrNull { group -> group.map { it.combo }.distinct().size >= 2 }
-                ?.first()?.track
-            agreed ?: obs.singleOrNull()
-                ?.takeIf { !it.track.id.startsWith("ai-") }?.track
+            // 文件名归属已验证的观察:归属确凿,直接采信;多份已验证
+            // 正文不一致时多半是截断差异,取组合数多、行数多的一份。
+            val validatedObs = obs.filter { it.validated }
+            if (validatedObs.isNotEmpty()) {
+                return@mapNotNull validatedObs.groupBy { it.fingerprint }.values
+                    .maxWithOrNull(
+                        compareBy<List<Observation>>(
+                            { g -> g.map { it.combo }.distinct().size },
+                            { g -> g.first().track.lines.size },
+                        )
+                    )?.first()?.track
+            }
+            val groups = obs.groupBy { it.fingerprint }.values
+                .map { g -> g to g.map { it.combo }.distinct().size }
+            val totalCombos = obs.map { it.combo }.distinct().size
+            if (groups.size > 1) {
+                // 冲突指纹:严格多数才采信,平局(1:1/2:2)整轨丢弃。
+                // 此前取第一个达到双组合的指纹,2:2 时等于抛硬币。
+                val (best, bestCount) = groups.maxByOrNull { it.second } ?: return@mapNotNull null
+                return@mapNotNull best.first().track
+                    .takeIf { bestCount >= 2 && bestCount * 2 > totalCombos }
+            }
+            // 无冲突单指纹:AI 轨道要求双组合一致;人工轨道单组合
+            // 只认 WBI 签名接口,未签名老接口单独给的不采信。
+            val only = obs.firstOrNull() ?: return@mapNotNull null
+            val comboCount = obs.map { it.combo }.distinct().size
+            when {
+                comboCount >= 2 -> only.track
+                !only.track.id.startsWith("ai-") && only.wbi -> only.track
+                else -> null
+            }
         }.sortedBy { priority(it.id) }
         fun buildResult(): LyricResult? {
             val tracks = confirmedTracks()
@@ -1073,6 +1134,13 @@ object BiliApi {
                 if (lan.isEmpty()) continue
                 // 本组合已观察过该 lan 就不重复拉正文
                 if (observations[lan]?.any { it.combo == comboIndex } == true) continue
+                val ownership = ownershipOf(lan, pick.s("subtitle_url"))
+                if (ownership == null) {
+                    // 文件名带别人的 aid+cid:错映射,连正文都不拉,
+                    // 换组合重新拉列表可能拿到对的
+                    if (lan.startsWith("ai-zh")) aiZhBodyFailed = true
+                    continue
+                }
                 val lines = fetchBody(pick)
                 if (lines.isEmpty()) {
                     if (lan.startsWith("ai-zh")) aiZhBodyFailed = true
@@ -1080,7 +1148,12 @@ object BiliApi {
                 }
                 val label = pick.s("lan_doc")?.trim()?.takeIf { it.isNotBlank() } ?: lan
                 observations.getOrPut(lan) { mutableListOf() }
-                    .add(Observation(comboIndex, LyricTrack(lan, label, lines), fingerprintOf(lines)))
+                    .add(
+                        Observation(
+                            comboIndex, wbi, ownership,
+                            LyricTrack(lan, label, lines), fingerprintOf(lines),
+                        )
+                    )
             }
             if (aiZhBodyFailed && observations.keys.none { it.startsWith("ai-zh") }) {
                 // ai-zh 正文 URL 过期/失败:同组合重新拉列表拿新 URL 再试一次
@@ -1093,29 +1166,32 @@ object BiliApi {
                     val lan = (pick.s("lan") ?: "").trim()
                     if (lan.isEmpty()) continue
                     if (observations[lan]?.any { it.combo == comboIndex } == true) continue
+                    val ownership = ownershipOf(lan, pick.s("subtitle_url")) ?: continue
                     val lines = fetchBody(pick)
                     if (lines.isNotEmpty()) {
                         val label = pick.s("lan_doc")?.trim()?.takeIf { it.isNotBlank() } ?: lan
                         observations.getOrPut(lan) { mutableListOf() }
-                            .add(Observation(comboIndex, LyricTrack(lan, label, lines), fingerprintOf(lines)))
+                            .add(
+                                Observation(
+                                    comboIndex, wbi, ownership,
+                                    LyricTrack(lan, label, lines), fingerprintOf(lines),
+                                )
+                            )
                     }
                 }
             }
-            // 默认轨道已确认即可停:已登录认 ai-zh,未登录认人工中文;
-            // 只拿到一份未经确认的 ai-zh 必须继续换组合交叉验证
+            // 默认轨道已确认即可停:已登录认 ai-zh(文件名归属验证
+            // 通过的单组合也算确认),未登录认人工中文;只拿到未经
+            // 确认的 ai-zh 必须继续换组合交叉验证
             val confirmed = confirmedTracks()
             val aiZhConfirmed = confirmed.any { it.id.startsWith("ai-zh") }
-            // 人工中文单观察虽可采信,仍尽量再跑一个组合交叉验证后才停
-            val zhConfirmed = observations.entries.any { (lan, obs) ->
-                lan.startsWith("zh") && obs.groupBy { it.fingerprint }.values
-                    .any { group -> group.map { it.combo }.distinct().size >= 2 }
-            }
+            val zhConfirmed = confirmed.any { it.id.startsWith("zh") }
             if (aiZhConfirmed || (!loggedInAtStart && zhConfirmed)) break
             // need_login_subtitle=true 且未登录:AI 字幕不会下发,别无谓重试;
             // 已登录则继续换组合(可能是 buvid 干扰导致登录态没被识别)
             if (!loggedInAtStart && needLogin && observations.isEmpty()) break
         }
-        // 空结果不进内层缓存(LyricsStore 有 45s 负缓存),降级兜底短 TTL
+        // 空/降级结果不进内层缓存,切走再切回会重新拉取确认
         val result = buildResult() ?: return LyricResult.EMPTY
         cacheResult(result)
         return result

@@ -81,6 +81,9 @@ object LyricsStore {
     /** 当前曲目(ensure 记录),登录态变化时据此重载 */
     private var currentTrack: Track? = null
 
+    /** 上次 ensure 的曲目 key:切到别的曲目时清掉空/降级缓存 */
+    private var lastEnsureKey: String? = null
+
     /** 已同步的登录态代次;与 BiliAuth.authEpoch 不一致说明登录态变了 */
     private var lastSeenAuthEpoch: Int = BiliAuth.authEpoch
 
@@ -178,6 +181,20 @@ object LyricsStore {
         }
     }
 
+    /**
+     * 清掉空/降级缓存(保留完整结果):切走再切回时重新拉取确认,
+     * 不被 45 秒负缓存/5 分钟降级缓存挡住——此前切回 45 秒内
+     * 根本不会重新请求,与「切回来重新拉取」的预期不符。
+     */
+    private fun clearNonFullCache() {
+        synchronized(cache) {
+            val it = cache.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().value.result.quality != LyricQuality.FULL) it.remove()
+            }
+        }
+    }
+
     /** 只清 B站字幕缓存;解灰歌词与 B站登录态无关,保留 */
     private fun clearBiliCache() {
         synchronized(cache) {
@@ -266,6 +283,8 @@ object LyricsStore {
             return
         }
         currentTrack = track
+        if (lastEnsureKey != null && lastEnsureKey != key) clearNonFullCache()
+        lastEnsureKey = key
         // 兜底同步登录态:监听还没跑到时 ensure 也能发现代次变化。
         // 清 B站缓存与当前 B站降级/空状态后落到下面的正常加载流程
         // (不直接 return,否则切到解灰曲目时会被误挡住不加载)
