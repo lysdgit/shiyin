@@ -109,10 +109,10 @@ object Downloader {
 
     /** 解析下载地址并探大小;解析失败抛 IOException(带具体原因) */
     suspend fun prepare(track: Track, quality: String): DownloadInfo = withContext(Dispatchers.IO) {
-        val (url, headers, fallbackExt) = if (track.isJiehui) {
+        var (url, headers, fallbackExt) = if (track.isJiehui) {
             val songId = track.songId ?: throw IOException("这首歌没有歌曲 id,无法下载")
             Triple(
-                JiehuiApi.streamUrl(songId, quality),
+                JiehuiApi.resolveStreamUrl(songId, quality),
                 mapOf("User-Agent" to BiliApi.UA, "Accept" to "*/*"),
                 if (quality == "lossless") "flac" else "mp3",
             )
@@ -133,7 +133,17 @@ object Downloader {
                 "m4a",
             )
         }
-        val (size, mime) = probe(url, headers)
+        var (size, mime) = probe(url, headers)
+        if (track.isJiehui && size == null && mime == null) {
+            // 缓存的已解析地址可能已过期:失效后重新解析再探一次
+            val songId = track.songId
+            if (songId != null) {
+                url = JiehuiApi.resolveStreamUrl(songId, quality, force = true)
+                val retryProbe = probe(url, headers)
+                size = retryProbe.first
+                mime = retryProbe.second
+            }
+        }
         val ext = extensionOf(url, mime, fallbackExt)
         // 文件名保持原有顺序:歌名 - 歌手(B站等无歌手时只用标题)
         val base = if (track.author.isBlank()) sanitize(track.title)

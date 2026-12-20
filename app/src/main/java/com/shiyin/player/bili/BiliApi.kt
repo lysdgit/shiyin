@@ -108,6 +108,10 @@ object BiliApi {
     }
 
     private fun cacheSet(key: String, value: Any?, ttlMs: Long) {
+        if (cache.size > 512) {
+            val now = System.currentTimeMillis()
+            cache.entries.removeIf { it.value.first <= now }
+        }
         cache[key] = Pair(System.currentTimeMillis() + ttlMs, value)
     }
 
@@ -577,14 +581,16 @@ object BiliApi {
 
     /**
      * playurl 解析 DASH 音频流。注意:不能带 buvid cookie,否则 412 风控;登录 Cookie 可带(解锁更高码率)。
-     * CDN 直链有时效,缓存 20 分钟;force = true 跳过缓存(403 重试用)。
+     * 只缓存已解析直链地址(不缓存音频):按 bvid+cid+音质+登录态缓存 30 分钟,
+     * 歌单循环播放不重复请求 playurl;force = true 先失效旧地址再重新解析(403 重试用)。
      */
     private val audioMutex = Mutex()
 
     suspend fun resolveAudio(bvid: String, cid: Long, quality: String, force: Boolean = false): AudioSrc =
         audioMutex.withLock {
-            val key = "audio:$bvid|$cid|$quality"
-            if (!force) (cacheGet(key) as? AudioSrc)?.let { return@withLock it }
+            val key = "audio:$bvid|$cid|$quality|${BiliAuth.authEpoch}"
+            if (force) cache.remove(key)
+            else (cacheGet(key) as? AudioSrc)?.let { return@withLock it }
             val res = getBili(
                 "https://api.bilibili.com/x/player/playurl?bvid=${encodeParam(bvid)}&cid=$cid&fnval=16",
                 withLogin(mapOf("user-agent" to UA, "referer" to "https://www.bilibili.com/")),
@@ -610,7 +616,7 @@ object BiliApi {
             }
             if (url.isNullOrEmpty()) throw IOException("该视频没有可用的音频流")
             val out = AudioSrc(httpsUrl(url)!!, kind, bandwidth)
-            cacheSet(key, out, 20 * 60 * 1000)
+            cacheSet(key, out, 30 * 60 * 1000)
             out
         }
 

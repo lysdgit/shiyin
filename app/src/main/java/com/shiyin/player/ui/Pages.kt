@@ -2,8 +2,6 @@
 
 package com.shiyin.player.ui
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -57,17 +55,11 @@ import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.Track
 import com.shiyin.player.data.Galbum
+import com.shiyin.player.jiehui.JiehuiApi
 import com.shiyin.player.player.PlayerBus
 import com.shiyin.player.util.httpsImageUrl
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.async
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 
 /* ================= 歌单 Tab ================= */
 
@@ -231,42 +223,150 @@ fun GalbumPage(nav: NavHostController, id: String) {
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     var deleting by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
+    var refreshProgress by remember { mutableStateOf<String?>(null) }
 
-    val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        if (uri == null || g == null) return@rememberLauncherForActivityResult
-        // 导出前自动补齐缺失的发布时间(每首一个 view 请求,并发 3)
-        val need = g.tracks.filter { it.pubdate <= 0L && !it.isJiehui && it.hasRef() }
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                if (need.isNotEmpty()) {
-                    val sem = Semaphore(3)
-                    val updated = coroutineScope {
-                        need.map { t ->
-                            async {
-                                sem.withPermit {
-                                    val info = runCatching { BiliApi.videoInfo(t.bvid, t.aid) }.getOrNull()
-                                    if (info != null) t.copy(pubdate = info.pubdate) else t
-                                }
+    // 能识别来源的歌单才可刷新:收藏夹 fav<id> / 网易云歌单 jiehui-playlist-<id> /
+    // 专辑 jiehui-album-<id> / UP主 u<mid> / 多P视频 BV 号;本地自建(c<时间戳>)无来源不显示
+    val refreshable = g != null && (
+        Regex("""fav\d+""").matches(g.id) ||
+            Regex("""jiehui-playlist-\d+""").matches(g.id) ||
+            Regex("""jiehui-album-\d+""").matches(g.id) ||
+            Regex("""u\d+""").matches(g.id) ||
+            Regex("""BV[0-9A-Za-z]{10}""").matches(g.id) ||
+            Regex("""av\d+""").matches(g.id)
+        )
+
+    fun refresh() {
+        val cur = g ?: return
+        if (refreshing) return
+        refreshing = true
+        refreshProgress = "刷新中…"
+        scope.launch {
+            try {
+                var newTitle = cur.title
+                var newAuthor = cur.author
+                var newCover = cur.cover
+                var partialNote: String? = null
+                val fresh: List<Track> = when {
+                    Regex("""fav\d+""").matches(cur.id) -> {
+                        val fav = BiliApi.fetchFavList(cur.id.removePrefix("fav")) { loaded, total ->
+                            refreshProgress = if (total > 0) "刷新中 $loaded/$total…" else "刷新中 $loaded…"
+                        }
+                        newTitle = fav.title.ifBlank { cur.title }
+                        newAuthor = fav.author.ifBlank { cur.author }
+                        newCover = fav.cover ?: cur.cover
+                        partialNote = fav.partialNote
+                        fav.items
+                    }
+                    Regex("""jiehui-playlist-\d+""").matches(cur.id) -> {
+                        val pl = JiehuiApi.importPlaylist(cur.id.removePrefix("jiehui-playlist-")) { loaded, total ->
+                            refreshProgress = if (total > 0) "刷新中 $loaded/$total…" else "刷新中…"
+                        }
+                        newTitle = pl.name.ifBlank { cur.title }
+                        newCover = pl.cover ?: cur.cover
+                        pl.tracks
+                    }
+                    Regex("""jiehui-album-\d+""").matches(cur.id) -> {
+                        val (info, list) = JiehuiApi.albumTracks(
+                            cur.id.removePrefix("jiehui-album-").toLong()
+                        )
+                        if (info != null) {
+                            newTitle = info.name.ifBlank { cur.title }
+                            newAuthor = info.artist.ifBlank { cur.author }
+                            newCover = info.cover ?: cur.cover
+                        }
+                        list
+                    }
+                    Regex("""u\d+""").matches(cur.id) -> {
+                        val mid = cur.id.removePrefix("u").toLong()
+                        val all = mutableListOf<Track>()
+                        val seen = mutableSetOf<String>()
+                        var total = 0
+                        try {
+                            for (pn in 1..200) {
+                                val r = BiliApi.getUserVideos(mid, pn)
+                                total = r.count
+                                all.addAll(r.items.filter { seen.add(it.key) })
+                                refreshProgress =
+                                    if (total > 0) "刷新中 ${all.size}/$total…" else "刷新中 ${all.size}…"
+                                if (r.isEnd || r.items.isEmpty() || (total > 0 && all.size >= total)) break
                             }
-                        }.awaitAll()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (all.isEmpty()) throw e
+                            partialNote = "只刷新到前 ${all.size} 首(${e.message ?: "后续分页失败"})"
+                        }
+                        if (all.isNotEmpty()) {
+                            newAuthor = all.first().author.ifBlank { cur.author }
+                            newCover = all.firstOrNull { !it.cover.isNullOrBlank() }?.cover ?: cur.cover
+                        }
+                        all
                     }
-                    updated.forEach { u ->
-                        val idx = g.tracks.indexOfFirst { it.key == u.key }
-                        if (idx >= 0) g.tracks[idx] = u
+                    else -> {
+                        // 多P视频歌单(id = bvid / av<aid>):重新拉分P表
+                        val info = if (cur.id.startsWith("BV")) {
+                            BiliApi.videoInfo(cur.id, null)
+                        } else {
+                            BiliApi.videoInfo(null, cur.id.removePrefix("av").toLongOrNull())
+                        }
+                        newTitle = info.title.ifBlank { cur.title }
+                        newAuthor = info.author.ifBlank { cur.author }
+                        newCover = info.cover ?: cur.cover
+                        info.pages.map { pg ->
+                            Track(
+                                bvid = info.bvid.ifBlank { null },
+                                aid = info.aid.takeIf { it > 0 },
+                                p = pg.p,
+                                title = "P${pg.p} ${pg.part}",
+                                author = info.author,
+                                cover = info.cover,
+                                duration = pg.duration,
+                                pagesCount = 1,
+                                cid = pg.cid,
+                            )
+                        }
                     }
-                    AppStore.saveGalbums()
                 }
-                ctx.contentResolver.openOutputStream(uri)?.use { os ->
-                    os.write(Json.encodeToString(g).toByteArray(Charsets.UTF_8))
+                if (fresh.isEmpty()) throw IllegalStateException("刷新后没有可播放的曲目,已保留原歌单")
+                // 部分加载且比原歌单还少:不覆盖更完整的旧歌单,只提示原因
+                if (partialNote != null && fresh.size < cur.tracks.size) {
+                    android.widget.Toast.makeText(
+                        ctx, "$partialNote,已保留原歌单", android.widget.Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
                 }
-            }
-            launch(Dispatchers.Main) {
-                val note = if (need.isNotEmpty()) {
-                    "已导出(补齐 ${need.size} 首的发布时间)"
-                } else "已导出"
-                android.widget.Toast.makeText(ctx, note, android.widget.Toast.LENGTH_SHORT).show()
+                val oldKeys = cur.tracks.map { it.key }.toSet()
+                val newKeys = fresh.map { it.key }.toSet()
+                val added = (newKeys - oldKeys).size
+                val removed = (oldKeys - newKeys).size
+                AppStore.upsertGalbum(
+                    Galbum(
+                        id = cur.id,
+                        title = newTitle,
+                        author = newAuthor,
+                        cover = newCover,
+                        visibility = cur.visibility,
+                        tracks = fresh.toMutableList(),
+                    )
+                )
+                val note = when {
+                    partialNote != null -> "已刷新(${fresh.size}首),$partialNote"
+                    added == 0 && removed == 0 -> "已是最新(${fresh.size}首)"
+                    else -> "已刷新:新增 $added 首,移除 $removed 首(共 ${fresh.size} 首)"
+                }
+                android.widget.Toast.makeText(ctx, note, android.widget.Toast.LENGTH_LONG).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.widget.Toast.makeText(
+                    ctx, "刷新失败,已保留原歌单:${e.message ?: "未知错误"}",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            } finally {
+                refreshing = false
+                refreshProgress = null
             }
         }
     }
@@ -332,12 +432,26 @@ fun GalbumPage(nav: NavHostController, id: String) {
                 Text("播放全部")
             }
             Spacer(Modifier.width(8.dp))
-            IconButton(onClick = { exportLauncher.launch("${g.title}.json") }) {
-                Icon(painterResource(R.drawable.ic_download), contentDescription = "导出", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (refreshable) {
+                IconButton(onClick = { refresh() }, enabled = !refreshing) {
+                    if (refreshing) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(painterResource(R.drawable.ic_refresh), contentDescription = "刷新歌单", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
             IconButton(onClick = { deleting = true }) {
                 Icon(painterResource(R.drawable.ic_trash), contentDescription = "删除歌单", tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        }
+        if (refreshProgress != null) {
+            Text(
+                refreshProgress!!,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+            )
         }
         Spacer(Modifier.height(4.dp))
         // 曲目列表

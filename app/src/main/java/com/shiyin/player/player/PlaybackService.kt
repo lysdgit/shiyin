@@ -53,11 +53,12 @@ class PlaybackService : MediaSessionService() {
             val q = uri.getQueryParameter("q") ?: "high"
             val stale = staleKeyOf(uri)?.let { staleKeys.remove(it) } ?: false
             if (uri.getQueryParameter("source") == "jiehui") {
-                // 解灰:meting 取链 302 到音频流(stream=1 站内代理),OkHttp 跟随重定向;
-                // 无可用音源时服务端回 404,走现有失败重试/跳曲逻辑(stale 时 retry=1 重新探测)
+                // 解灰:已解析地址缓存(songId+音质,30 分钟),循环播放不重复请求
+                // meting 取链;stale(播放失败重试)时失效缓存并 retry=1 重新解析。
+                // 无可用音源时回退 meting 地址,服务端回 404 走现有失败重试/跳曲逻辑
                 val songId = uri.getQueryParameter("songId")?.toLongOrNull() ?: 0L
                 return dataSpec.buildUpon()
-                    .setUri(Uri.parse(JiehuiApi.streamUrl(songId, q, retry = stale)))
+                    .setUri(Uri.parse(JiehuiApi.resolveStreamUrl(songId, q, force = stale)))
                     .setHttpRequestHeaders(
                         mapOf(
                             "User-Agent" to BiliApi.UA,

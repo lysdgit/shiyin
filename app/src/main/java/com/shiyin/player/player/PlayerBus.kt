@@ -57,6 +57,25 @@ object PlayerBus {
     /** 单曲播放/播放全部的在途任务:连点时取消旧的,慢的不能后完成抢播串台 */
     private var playJob: Job? = null
 
+    /**
+     * 待记历史的曲目:切歌/恢复队列只登记候选,真正进入播放状态才落历史。
+     * 冷启动恢复队列的 seekTo 会触发 SEEK 转场,旧逻辑无条件记历史,
+     * 导致没点播放就多一条记录;现在恢复后不播放不记,点播放才记。
+     * 每次转场换代(generation),旧候选的延迟任务作废,中间转场
+     * (如播放全部先落到第 1 首再 seek 到目标首)不会误记。
+     */
+    private var pendingHistoryItem: MediaItem? = null
+    private var pendingHistoryGeneration = 0
+    private var pendingHistoryJob: Job? = null
+    /** 上一次转场的 mediaId:PLAYLIST_CHANGED 同曲目(封面替换/音质重建)不算新播放 */
+    private var lastTransitionMediaId: String? = null
+    /**
+     * 音质切换重建时间线的内部 seek 抑制:同曲目继续播放不重复记历史。
+     * 带有效期,避免 seek 未产生转场时残留标记误伤之后真正的切歌。
+     */
+    private var suppressHistorySeekId: String? = null
+    private var suppressHistorySeekUntil = 0L
+
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     fun connect(context: Context) {
@@ -91,19 +110,40 @@ object PlayerBus {
                 val idx = controller?.currentMediaItemIndex ?: -1
                 AppStore.queue.value = AppStore.queue.value.copy(index = idx)
                 AppStore.saveQueue()
-                // 听歌记录:切歌/自动下一首/单曲循环重复才记;恢复队列(PLAYLIST_CHANGED)不记
-                val shouldLog = when (reason) {
-                    Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT,
-                    Player.MEDIA_ITEM_TRANSITION_REASON_AUTO,
-                    Player.MEDIA_ITEM_TRANSITION_REASON_SEEK -> true
-                    else -> false
+                // 听歌记录:转场只登记待记候选,真正播放起来才落历史(见
+                // armPendingHistory)。恢复队列的 seek、暂停时选中曲目、
+                // 播放失败跳曲都不会误记;暂停后继续播放无新候选,不重复记。
+                val previousId = lastTransitionMediaId
+                lastTransitionMediaId = mediaItem?.mediaId
+                when {
+                    mediaItem == null -> clearPendingHistory()
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK &&
+                        mediaItem.mediaId == suppressHistorySeekId &&
+                        System.currentTimeMillis() <= suppressHistorySeekUntil -> {
+                        // 音质切换内部 seek:同曲目继续,不登记新候选;
+                        // 恢复后未播放的候选保留,之后点播放照常记
+                        suppressHistorySeekId = null
+                        if (pendingHistoryItem?.mediaId != mediaItem.mediaId) clearPendingHistory()
+                    }
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT ||
+                        reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                        reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK ->
+                        armPendingHistory(mediaItem)
+                    // 播放全部落到第 1 首、删当前曲目后继任、冷启动恢复:
+                    // 换了曲目才登记候选;同曲目(封面替换/音质重建)保留原候选
+                    mediaItem.mediaId != previousId -> armPendingHistory(mediaItem)
+                    pendingHistoryItem?.mediaId != mediaItem.mediaId -> clearPendingHistory()
                 }
-                if (shouldLog && mediaItem != null) logPlayHistory(mediaItem)
                 if (mediaItem != null) verifyCurrentCover(mediaItem)
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 this@PlayerBus.isPlaying.value = isPlaying
+                // 真正播放起来才记历史:恢复后点播放、切歌缓冲完成、
+                // 自动下一首实际出声都走这里
+                if (isPlaying && pendingHistoryItem != null) {
+                    schedulePendingHistory(pendingHistoryGeneration, playedConfirmed = true)
+                }
             }
         })
     }
@@ -155,6 +195,47 @@ object PlayerBus {
             // 不会刷新它。即便队列封面本就正确、只是时间线里是旧图,也要补上。
             // 放在回写之后:replace 触发的 transition 回调再校验时已是新封面,不会循环。
             refreshCurrentArtwork(track.key, newCover)
+        }
+    }
+
+    /** 登记待记历史候选;已在播放(无缝切歌/单曲循环)则安排落历史 */
+    private fun armPendingHistory(item: MediaItem) {
+        pendingHistoryItem = item
+        pendingHistoryGeneration++
+        pendingHistoryJob?.cancel()
+        pendingHistoryJob = null
+        if (controller?.isPlaying == true) {
+            schedulePendingHistory(pendingHistoryGeneration, playedConfirmed = false)
+        }
+    }
+
+    private fun clearPendingHistory() {
+        pendingHistoryItem = null
+        pendingHistoryGeneration++
+        pendingHistoryJob?.cancel()
+        pendingHistoryJob = null
+    }
+
+    /**
+     * 延迟一小段时间再落历史:播放全部/切分P等操作会连续产生中间转场,
+     * 候选被下一转场换代后旧任务自动作废,只记最终真正播放的那首。
+     * 到期时仍在缓冲/已失败跳走则不记,候选保留等下一次真正播放。
+     */
+    private fun schedulePendingHistory(generation: Int, playedConfirmed: Boolean) {
+        pendingHistoryJob?.cancel()
+        pendingHistoryJob = scope.launch {
+            delay(500)
+            if (generation != pendingHistoryGeneration) return@launch
+            val item = pendingHistoryItem ?: return@launch
+            val c = controller ?: return@launch
+            if (c.currentMediaItem?.mediaId != item.mediaId) return@launch
+            val actuallyPlayed = c.isPlaying ||
+                (playedConfirmed && c.playbackState == Player.STATE_READY)
+            if (!actuallyPlayed) return@launch
+            // 先消费候选再落盘:暂停后继续播放、封面替换等不会重复记
+            pendingHistoryItem = null
+            pendingHistoryGeneration++
+            logPlayHistory(item)
         }
     }
 
@@ -490,6 +571,9 @@ object PlayerBus {
         AppStore.saveSettings()
         val tracks = AppStore.queue.value.tracks
         if (tracks.isEmpty()) return
+        // 重建时间线 + seek 回原进度是内部动作,同曲目继续播放不重复记历史
+        suppressHistorySeekId = tracks.getOrNull(idx.coerceAtLeast(0))?.key
+        suppressHistorySeekUntil = System.currentTimeMillis() + 2_000
         c.setMediaItems(tracks.map { mediaItemFor(it) })
         c.seekTo(idx.coerceAtLeast(0), pos)
         c.prepare()
