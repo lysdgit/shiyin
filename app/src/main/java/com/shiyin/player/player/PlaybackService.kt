@@ -43,7 +43,9 @@ class PlaybackService : MediaSessionService() {
         val cid = uri.getQueryParameter("cid") ?: return null
         val q = uri.getQueryParameter("q") ?: return null
         val songId = uri.getQueryParameter("songId") ?: "0"
-        return "$source|$bvid|$songId|$cid|$q"
+        val aid = uri.getQueryParameter("aid") ?: "0"
+        val p = uri.getQueryParameter("p") ?: "1"
+        return "$source|$bvid|$songId|$aid|$p|$cid|$q"
     }
 
     private val resolver = object : ResolvingDataSource.Resolver {
@@ -53,7 +55,7 @@ class PlaybackService : MediaSessionService() {
             val q = uri.getQueryParameter("q") ?: "high"
             val stale = staleKeyOf(uri)?.let { staleKeys.remove(it) } ?: false
             if (uri.getQueryParameter("source") == "jiehui") {
-                // 解灰:已解析地址缓存(songId+音质,30 分钟),循环播放不重复请求
+                // 解灰:已解析地址缓存(songId+音质,2 小时),循环播放不重复请求
                 // meting 取链;stale(播放失败重试)时失效缓存并 retry=1 重新解析。
                 // 无可用音源时回退 meting 地址,服务端回 404 走现有失败重试/跳曲逻辑
                 val songId = uri.getQueryParameter("songId")?.toLongOrNull() ?: 0L
@@ -67,10 +69,19 @@ class PlaybackService : MediaSessionService() {
                     )
                     .build()
             }
-            val bvid = uri.getQueryParameter("bvid") ?: ""
-            val cid = uri.getQueryParameter("cid")?.toLongOrNull() ?: 0L
-            val src = runBlocking {
-                BiliApi.resolveAudio(bvid, cid, q, force = stale)
+            val rawBvid = uri.getQueryParameter("bvid")?.trim() ?: ""
+            val rawCid = uri.getQueryParameter("cid")?.toLongOrNull() ?: 0L
+            val aid = uri.getQueryParameter("aid")?.toLongOrNull()?.takeIf { it > 0 }
+            val p = uri.getQueryParameter("p")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+            // 音频与字幕同走 validatedPart 校验/纠正 cid:存量队列 cid
+            // 缺失或错位时,此前音频按占位 URI 的旧 cid 解析、字幕按
+            // ensureMeta 纠正后的 cid 请求,两边不是同一分P就会串台。
+            // 校验失败(网络)时音频回退旧 cid 保播放连续,字幕侧严格无字幕
+            val (bvid, _, src) = runBlocking {
+                val v = BiliApi.validatedPart(rawBvid, aid, p, rawCid)
+                val eb = v?.bvid ?: rawBvid
+                val ec = v?.cid ?: rawCid
+                Triple(eb, ec, BiliApi.resolveAudio(eb, ec, q, force = stale))
             }
             return dataSpec.buildUpon()
                 .setUri(Uri.parse(src.url))

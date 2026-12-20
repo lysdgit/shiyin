@@ -48,11 +48,20 @@ data class LyricLine(val fromMs: Long, val toMs: Long, val text: String)
 /** 歌词/字幕质量:FULL=首选来源完整结果;DEGRADED=降级来源(短 TTL,到期重试升级);EMPTY=无结果(负缓存) */
 enum class LyricQuality { FULL, DEGRADED, EMPTY }
 
+/**
+ * 一条可选歌词/字幕轨道:B站 id=lan(ai-zh/zh-CN/en…),label=lan_doc;
+ * 解灰 id=original/translation/roma,label=原文/翻译/罗马音。
+ */
+data class LyricTrack(val id: String, val label: String, val lines: List<LyricLine>)
+
 /** 带来源/质量的歌词结果,供 LyricsStore 决定缓存 TTL,降级结果不能永久缓存 */
 data class LyricResult(
     val lines: List<LyricLine>,
     val quality: LyricQuality,
     val source: String,
+    /** 全部可用轨道(供全屏页右上角切换);lines 为默认轨道正文 */
+    val tracks: List<LyricTrack> = emptyList(),
+    val defaultTrackId: String? = null,
 ) {
     companion object {
         val EMPTY = LyricResult(emptyList(), LyricQuality.EMPTY, "none")
