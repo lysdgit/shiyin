@@ -559,17 +559,6 @@ fun SettingsTab() {
                             versionClicks = 0
                             lastVersionClickAt = 0L
                             showSourceStats = !showSourceStats
-                            Toast.makeText(
-                                versionCtx,
-                                if (showSourceStats) "已显示音源统计" else "已隐藏音源统计",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        } else if (versionClicks >= 2) {
-                            Toast.makeText(
-                                versionCtx,
-                                "再点 ${6 - versionClicks} 次${if (showSourceStats) "隐藏" else "显示"}音源统计",
-                                Toast.LENGTH_SHORT,
-                            ).show()
                         }
                     }.padding(vertical = 12.dp)
                 ) {
