@@ -171,13 +171,14 @@ object PlayerBus {
         prefetchJob?.cancel()
         val q = AppStore.queue.value
         if (q.tracks.size < 2) return
-        val next = q.tracks.getOrNull(currentIndex + 1)
-            ?: if (q.mode == "loop") q.tracks.firstOrNull() else null
+        val next: Track = q.tracks.getOrNull(currentIndex + 1)
+            ?: (if (q.mode == "loop") q.tracks.firstOrNull() else null)
             ?: return
-        if (!next.isJiehui || next.songId == null) return
+        if (!next.isJiehui) return
+        val songId: Long = next.songId ?: return
         val quality = AppStore.settings.value.quality
         prefetchJob = scope.launch(Dispatchers.IO) {
-            runCatching { JiehuiApi.resolveStreamUrl(next.songId, quality) }
+            runCatching { JiehuiApi.resolveStreamUrl(songId, quality) }
         }
     }
 
