@@ -21,7 +21,7 @@ import kotlinx.coroutines.launch
  * 不再各加载各的(此前两处独立 LaunchedEffect 独立请求,预览行会串台、
  * 全屏页正常,两边对不上)。
  *
- * 音源严格分开:解灰走解灰站歌词(JiehuiApi.getLyricsResult,网易云备选为
+ * 音源严格分开:在线走在线音乐歌词(JiehuiApi.getLyricsResult,音乐平台备选为
  * 降级),Bilibili 走 CC 字幕(BiliApi.getSubtitlesResult,AI 字幕优先),
  * 没有就是空,UI 显示「无字幕」。状态带曲目 key,切歌瞬间旧歌词立即失效;
  * 新请求取消旧请求,旧结果晚返回也不会写到新歌上。
@@ -29,7 +29,7 @@ import kotlinx.coroutines.launch
  * 降级结果不永久缓存:缓存带质量与 TTL(完整 6 小时/降级 5 分钟/空结果
  * 45 秒负缓存),到期后 ensure 会重新请求升级;B站登录态变化时清字幕缓存、
  * 取消在途请求并重载当前 B站曲目,未登录的人工字幕/空结果不能挡住
- * 登录后的 AI 字幕(反之亦然),解灰曲目不受影响、保留显示。
+ * 登录后的 AI 字幕(反之亦然),在线曲目不受影响、保留显示。
  */
 object LyricsStore {
 
@@ -89,7 +89,7 @@ object LyricsStore {
 
     /**
      * 用户选过的轨道偏好(内存,不落盘):切歌后新曲有同类型轨道时沿用,
-     * 没有则回该曲默认(B站 ai-zh 优先、解灰原文)。解灰记
+     * 没有则回该曲默认(B站 ai-zh 优先、在线原文)。在线记
      * original/translation/roma,B站记 lan(人工中文按 zh 家族匹配)。
      */
     private var preferredJiehuiKind: String? = null
@@ -195,7 +195,7 @@ object LyricsStore {
         }
     }
 
-    /** 只清 B站字幕缓存;解灰歌词与 B站登录态无关,保留 */
+    /** 只清 B站字幕缓存;在线歌词与 B站登录态无关,保留 */
     private fun clearBiliCache() {
         synchronized(cache) {
             val it = cache.entries.iterator()
@@ -205,14 +205,14 @@ object LyricsStore {
         }
     }
 
-    /** 缓存键:B站带登录态代次,登录/退出/过期后旧结果自然失效;解灰只带歌曲 id */
+    /** 缓存键:B站带登录态代次,登录/退出/过期后旧结果自然失效;在线只带歌曲 id */
     private fun cacheKeyFor(track: Track, key: String): String =
         // v2:字幕双组合确认上线前的缓存结果一律失效,不沿用旧错字幕
         if (track.isJiehui) key else "v2:$key|e${BiliAuth.authEpoch}"
 
     /**
      * 登录/退出/过期/换号:清 B站字幕缓存、取消在途请求、清当前 B站状态
-     * 并重载当前曲目;当前是解灰曲目时保留显示与在途请求,不打断。
+     * 并重载当前曲目;当前是在线曲目时保留显示与在途请求,不打断。
      * 幂等:lastSeenAuthEpoch 已同步时不重复处理(监听与 ensure 兜底共用)。
      */
     private fun onAuthChanged() {
@@ -221,7 +221,7 @@ object LyricsStore {
         lastSeenAuthEpoch = epoch
         clearBiliCache()
         val track = currentTrack
-        if (track != null && track.isJiehui) return // 解灰歌词与登录态无关
+        if (track != null && track.isJiehui) return // 在线歌词与登录态无关
         generation++
         job?.cancel()
         job = null
@@ -287,7 +287,7 @@ object LyricsStore {
         lastEnsureKey = key
         // 兜底同步登录态:监听还没跑到时 ensure 也能发现代次变化。
         // 清 B站缓存与当前 B站降级/空状态后落到下面的正常加载流程
-        // (不直接 return,否则切到解灰曲目时会被误挡住不加载)
+        // (不直接 return,否则切到在线曲目时会被误挡住不加载)
         if (BiliAuth.authEpoch != lastSeenAuthEpoch) {
             lastSeenAuthEpoch = BiliAuth.authEpoch
             clearBiliCache()
@@ -351,7 +351,7 @@ object LyricsStore {
                     BiliApi.getSubtitlesResult(track)
                 }
                 // 请求中途登录态变化:B站降级结果不写新登录态缓存/状态,
-                // 由登录态变化重载接管;解灰结果与登录态无关,照常写入
+                // 由登录态变化重载接管;在线结果与登录态无关,照常写入
                 if (track.isJiehui || BiliAuth.authEpoch == epochAtStart) {
                     cachePut(cacheKey, result)
                     if (gen == generation && state.value.key == key &&

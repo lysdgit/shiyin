@@ -21,7 +21,7 @@ import java.io.OutputStream
 
 /**
  * 下载当前歌曲到系统 Download 目录。
- * B站:playurl 解析音频流(带 Referer);解灰:/meting/ 取链(当前音质)。
+ * B站:playurl 解析音频流(带 Referer);在线音乐:本地取链(当前音质)。
  * 先 prepare() 探文件大小给用户确认,确认后 download() 真正下载并回调进度。
  * Android 10+ 走 MediaStore Downloads(免存储权限);更低版本写公共 Download 目录
  * (需 WRITE_EXTERNAL_STORAGE,Manifest 已声明 maxSdk 28)。
@@ -109,11 +109,12 @@ object Downloader {
 
     /** 解析下载地址并探大小;解析失败抛 IOException(带具体原因) */
     suspend fun prepare(track: Track, quality: String): DownloadInfo = withContext(Dispatchers.IO) {
-        var (url, headers, fallbackExt) = if (track.isJiehui) {
+        var (url, headers0, fallbackExt) = if (track.isJiehui) {
             val songId = track.songId ?: throw IOException("这首歌没有歌曲 id,无法下载")
+            val resolved = JiehuiApi.resolveStreamUrl(songId, quality)
             Triple(
-                JiehuiApi.resolveStreamUrl(songId, quality),
-                mapOf("User-Agent" to BiliApi.UA, "Accept" to "*/*"),
+                resolved,
+                JiehuiApi.playbackHeaders(resolved),
                 if (quality == "lossless") "flac" else "mp3",
             )
         } else {
@@ -133,12 +134,15 @@ object Downloader {
                 "m4a",
             )
         }
+        if (url.isBlank()) throw IOException("这首歌暂时无法下载")
+        var headers = headers0
         var (size, mime) = probe(url, headers)
         if (track.isJiehui && size == null && mime == null) {
             // 缓存的已解析地址可能已过期:失效后重新解析再探一次
             val songId = track.songId
             if (songId != null) {
                 url = JiehuiApi.resolveStreamUrl(songId, quality, force = true)
+                headers = JiehuiApi.playbackHeaders(url)
                 val retryProbe = probe(url, headers)
                 size = retryProbe.first
                 mime = retryProbe.second

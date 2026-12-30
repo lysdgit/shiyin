@@ -4,6 +4,7 @@ package com.shiyin.player.ui
 
 import android.app.Activity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.enableEdgeToEdge
 import android.os.Build
 import androidx.compose.animation.core.Animatable
@@ -64,6 +65,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -112,6 +114,33 @@ fun ShiyinApp() {
         var currentTab by rememberSaveable { mutableIntStateOf(0) }
         val dark = isDarkTheme()
         val activity = LocalContext.current as? androidx.activity.ComponentActivity
+
+        // 系统返回统一处理:二级页(歌词/播放/歌单详情/专辑/歌手/UP主)回上一级;
+        // 非搜索 Tab 回搜索 Tab;搜索有结果时先清结果回搜索首页。
+        // 只有搜索首页无结果时不拦截,交给系统退出。弹层/对话框后注册,优先于此处。
+        BackHandler(
+            enabled = route != "main" || currentTab != 0 ||
+                SearchState.searched || SearchState.query.text.isNotEmpty()
+        ) {
+            when {
+                route != "main" -> nav.popBackStack()
+                currentTab != 0 -> currentTab = 0
+                else -> {
+                    SearchState.reset()
+                    SearchState.query = TextFieldValue("")
+                }
+            }
+        }
+
+        // 通知栏点击:切到播放页(已在播放页或无队列时不重复导航)
+        val openPlayerReq = PlayerBus.openPlayerRequest.value
+        LaunchedEffect(openPlayerReq) {
+            if (openPlayerReq > 0 && route != "player" &&
+                AppStore.queue.value.tracks.isNotEmpty()
+            ) {
+                nav.navigate("player") { launchSingleTop = true }
+            }
+        }
 
         // 状态栏/导航栏图标深浅跟随应用主题(切主题即时生效)
         LaunchedEffect(dark) {
@@ -570,7 +599,10 @@ fun Cover(url: String?, size: Dp, radius: Int = 6) {
         )
         AsyncImage(
             // http 明文封面统一升级 https(见 util/ImageUrl.kt)
-            model = httpsImageUrl(url),
+            // 列表小图给音乐图床加尺寸参数,避免下载原图拖慢封面显示
+            model = httpsImageUrl(url)?.let { u ->
+                if (u.contains("music.126.net") && !u.contains("param=")) "$u?param=200y200" else u
+            },
             contentDescription = null,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop,

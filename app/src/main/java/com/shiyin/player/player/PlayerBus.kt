@@ -45,6 +45,10 @@ object PlayerBus {
     val isPlaying = mutableStateOf(false)
     private var connecting = false
 
+    /** 通知栏点击请求打开播放页:计数变化即一次请求,UI 监听后导航 */
+    val openPlayerRequest = mutableStateOf(0)
+    const val EXTRA_OPEN_PLAYER = "open_player"
+
     /** UI 弹层总线(队列抽屉 / 粘贴弹窗 / 加入歌单弹窗) */
     val showQueue = mutableStateOf(false)
     val showPaste = mutableStateOf(false)
@@ -144,7 +148,10 @@ object PlayerBus {
                     mediaItem.mediaId != previousId -> armPendingHistory(mediaItem)
                     pendingHistoryItem?.mediaId != mediaItem.mediaId -> clearPendingHistory()
                 }
-                if (mediaItem != null) verifyCurrentCover(mediaItem)
+                if (mediaItem != null) {
+                    verifyCurrentCover(mediaItem)
+                    prefetchNext(idx)
+                }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -158,8 +165,46 @@ object PlayerBus {
         })
     }
 
+    private var prefetchJob: Job? = null
+    /** 预取单飞:阻塞式取链取消不掉,快速切歌只保留最新一个待预取下标 */
+    private var prefetchPendingIndex: Int? = null
+    private val prefetchLock = Any()
+
     /**
-     * 播放到解灰曲目时核对封面是否正确(detail 为准),错图/兜底图回写队列与歌单。
+     * 预取下一首在线曲目的播放地址(只缓存地址,不缓存音频):
+     * 当前曲播放期间后台解析,自动切歌时命中缓存不用再等取链。
+     */
+    private fun prefetchNext(currentIndex: Int) {
+        synchronized(prefetchLock) {
+            if (prefetchJob?.isActive == true) {
+                // 旧预取还在阻塞取链(取消不掉),不堆积新任务,
+                // 只记最新下标,旧的跑完再预取最新的
+                prefetchPendingIndex = currentIndex
+                return
+            }
+        }
+        val q = AppStore.queue.value
+        if (q.tracks.size < 2) return
+        val next: Track = q.tracks.getOrNull(currentIndex + 1)
+            ?: (if (q.mode == "loop") q.tracks.firstOrNull() else null)
+            ?: return
+        if (!next.isJiehui) return
+        val songId: Long = next.songId ?: return
+        val quality = AppStore.settings.value.quality
+        val job = scope.launch(Dispatchers.IO) {
+            runCatching { JiehuiApi.resolveStreamUrl(songId, quality, durationSec = next.duration) }
+            val pending = synchronized(prefetchLock) {
+                val p = prefetchPendingIndex
+                prefetchPendingIndex = null
+                p
+            }
+            if (pending != null && pending != currentIndex) prefetchNext(pending)
+        }
+        synchronized(prefetchLock) { prefetchJob = job }
+    }
+
+    /**
+     * 播放到在线曲目时核对封面是否正确(detail 为准),错图/兜底图回写队列与歌单。
      * 切歌取消上一首的校验;晚返回时按曲目 key 重新定位,绝不写到下一首。
      */
     private fun verifyCurrentCover(item: MediaItem) {
@@ -308,7 +353,7 @@ object PlayerBus {
 
     fun mediaItemFor(track: Track): MediaItem {
         val q = AppStore.settings.value.quality
-        // 占位 URI 带来源:PlaybackService 按 source 分流解析(B站 playurl / 解灰 meting)
+        // 占位 URI 带来源:PlaybackService 按 source 分流解析(B站 playurl / 在线音乐本地取链)
         val uri = Uri.parse("shiyin://track").buildUpon()
             .appendQueryParameter("source", track.source)
             .appendQueryParameter("songId", (track.songId ?: 0L).toString())
@@ -317,6 +362,7 @@ object PlayerBus {
             .appendQueryParameter("p", track.p.coerceAtLeast(1).toString())
             .appendQueryParameter("cid", (track.cid ?: 0L).toString())
             .appendQueryParameter("q", q)
+            .appendQueryParameter("dur", track.duration.toString())
             .build()
         val meta = MediaMetadata.Builder()
             .setTitle(track.title)

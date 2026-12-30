@@ -2,6 +2,7 @@
 
 package com.shiyin.player.ui
 
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -49,6 +50,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.shiyin.player.R
+import com.shiyin.player.jiehui.MusicSources
 import coil3.compose.AsyncImage
 import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.bili.BiliAuth
@@ -138,14 +140,9 @@ fun SettingsTab() {
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.weight(1f),
             )
-            Text(
-                "拾音 v" + com.shiyin.player.BuildConfig.VERSION_NAME,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
 
-        // 音源(Bilibili / 解灰网站,搜索按所选音源走;歌单/队列/历史共用)
+        // 音源(Bilibili / 在线音乐,搜索按所选音源走;歌单/队列/历史共用)
         Column(
             Modifier
                 .fillMaxWidth()
@@ -161,7 +158,7 @@ fun SettingsTab() {
                     AppStore.saveSettings()
                 }
                 Spacer(Modifier.width(12.dp))
-                ChoiceOption("解灰网站", s.source == "jiehui", Modifier.weight(1f)) {
+                ChoiceOption("在线音乐", s.source == "jiehui", Modifier.weight(1f)) {
                     AppStore.settings.value = AppStore.settings.value.copy(source = "jiehui")
                     AppStore.saveSettings()
                 }
@@ -189,8 +186,24 @@ fun SettingsTab() {
             val account = BiliAuth.account.value
             when {
                 BiliAuth.isLoggedIn && account != null -> {
+                    val hideProfile = AppStore.settings.value.hideBiliProfile
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        AsyncImage(
+                        if (hideProfile) {
+                            Box(
+                                Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painterResource(R.drawable.ic_person),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
+                        } else AsyncImage(
                             model = httpsImageUrl(account.face),
                             contentDescription = null,
                             modifier = Modifier
@@ -200,9 +213,9 @@ fun SettingsTab() {
                         )
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(account.name.ifBlank { "已登录" }, style = MaterialTheme.typography.bodyLarge)
+                            Text(if (hideProfile) "已登录" else account.name.ifBlank { "已登录" }, style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                "UID ${account.mid}",
+                                if (hideProfile) "UID ***" else "UID ${account.mid}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -234,7 +247,7 @@ fun SettingsTab() {
 
         Spacer(Modifier.height(16.dp))
 
-        // 音质(与播放页音质共用同一设置;解灰按 128K/192K/320K/无损取链,B站无损取最高码率)
+        // 音质(与播放页音质共用同一设置;在线按 128K/192K/320K/无损取链,B站无损取最高码率)
         Column(
             Modifier
                 .fillMaxWidth()
@@ -501,7 +514,7 @@ fun SettingsTab() {
             Text("关于", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
             Text(
-                "拾音 Shiyin · B站音频搜索与播放器",
+                "拾音 Shiyin · 音乐播放器",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -511,6 +524,77 @@ fun SettingsTab() {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(8.dp))
+            // 版本信息:运行时从 PackageManager 读,不写死;构建号即 versionCode
+            // (CI 用 GITHUB_RUN_NUMBER),更新日期取包的 lastUpdateTime
+            val versionCtx = LocalContext.current
+            val versionInfo = remember {
+                runCatching {
+                    val pm = versionCtx.packageManager
+                    val pi = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        pm.getPackageInfo(
+                            versionCtx.packageName,
+                            android.content.pm.PackageManager.PackageInfoFlags.of(0),
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageInfo(versionCtx.packageName, 0)
+                    }
+                    val code = if (android.os.Build.VERSION.SDK_INT >= 28) {
+                        pi.longVersionCode
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pi.versionCode.toLong()
+                    }
+                    val updated = java.text.SimpleDateFormat(
+                        "yyyy-MM-dd HH:mm", java.util.Locale.CHINA,
+                    ).format(java.util.Date(pi.lastUpdateTime))
+                    Triple(pi.versionName ?: "未知", code, updated)
+                }.getOrNull()
+            }
+            // 音源统计默认隐藏:连续点击版本信息 6 次才显示(开发者彩蛋),
+            // 再点 6 次隐藏;状态只在本次打开设置页期间有效,不持久化
+            var showSourceStats by remember { mutableStateOf(false) }
+            var versionClicks by remember { mutableStateOf(0) }
+            var lastVersionClickAt by remember { mutableStateOf(0L) }
+            if (versionInfo != null) {
+                Column(
+                    // 点击区域铺满整行并加上下内边距,避免只点中文字宽度才计数;
+                    // padding 放在 clickable 之后,内边距区域也算点击范围
+                    Modifier.fillMaxWidth().clickable {
+                        // 2 秒内连续点击才计数,间隔超时重新开始,避免日常误触攒次数
+                        val now = System.currentTimeMillis()
+                        if (now - lastVersionClickAt > 2000) versionClicks = 0
+                        lastVersionClickAt = now
+                        versionClicks++
+                        if (versionClicks >= 6) {
+                            versionClicks = 0
+                            lastVersionClickAt = 0L
+                            showSourceStats = !showSourceStats
+                        }
+                    }.padding(vertical = 12.dp)
+                ) {
+                    Text(
+                        "版本 v${versionInfo.first}(构建 ${versionInfo.second})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "更新日期 ${versionInfo.third}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            if (showSourceStats) {
+                // 音源统计:各取链接口平均耗时与成功率,自适应排序依据
+                Text(
+                    MusicSources.statsSummary(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+            }
             val uriHandler = LocalUriHandler.current
             Text(
                 "GitHub:github.com/lysdgit/shiyin",
@@ -687,10 +771,31 @@ private fun MyFavFoldersSection() {
     }
 
     Spacer(Modifier.height(12.dp))
-    OutlinedButton(onClick = {
-        expanded = !expanded
-        if (expanded && folders == null) loadFolders()
-    }) { Text(if (expanded) "收起我的收藏夹" else "我的收藏夹") }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedButton(onClick = {
+            expanded = !expanded
+            if (expanded && folders == null) loadFolders()
+        }) { Text(if (expanded) "收起我的收藏夹" else "我的收藏夹") }
+        Spacer(Modifier.width(8.dp))
+        val hideProfile = AppStore.settings.value.hideBiliProfile
+        Box(
+            Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .clickable {
+                    AppStore.settings.value = AppStore.settings.value.copy(hideBiliProfile = !hideProfile)
+                    AppStore.saveSettings()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painterResource(if (hideProfile) R.drawable.ic_visibility_off else R.drawable.ic_visibility),
+                contentDescription = if (hideProfile) "显示个人信息" else "隐藏个人信息",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+    }
 
     if (expanded) {
         Spacer(Modifier.height(8.dp))
