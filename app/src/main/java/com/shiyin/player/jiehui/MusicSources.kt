@@ -218,7 +218,7 @@ object MusicSources {
 
     private val infoCache = ConcurrentHashMap<Long, SongInfo>()
 
-    // 同一 songId 并发去重:64 把条带锁,酷我/bodian/酷狗/咪咕同时
+    // 同一 songId 并发去重:64 把条带锁,bodian/酷狗/咪咕同时
     // 要元信息时只发一次 detail,其余等锁后命中缓存(失败则各自重试)
     private val infoLocks = Array(64) { Any() }
 
@@ -328,7 +328,7 @@ object MusicSources {
      */
     private fun srcUnm(): String? = null
 
-    /* -------- 按歌名匹配的补充音源(酷狗/酷我/咪咕) --------
+    /* -------- 按歌名匹配的补充音源(酷狗/咪咕) --------
      * 与 ID 直换链的音源并发赛跑、早停,不串行等待,不拖慢取链;
      * 元信息复用 songInfo 缓存(与 bodian 共用一次 detail 请求)。
      * 匹配校验:前 5 条里时长相差 5 秒内才采信,避免翻唱/同名串歌;
@@ -341,20 +341,6 @@ object MusicSources {
             s.substringBefore('(').substringBefore('（').trim().lowercase()
         }
         return strip(candidate) == strip(name)
-    }
-
-    /** 酷我独立音源:搜索匹配后 antiserver 换链(mp3),与 bodian 签名路径互补 */
-    private fun srcKuwo(round: Round, id: Long, scale: Double): String? {
-        val info = songInfo(round, id, scale) ?: return null
-        val hit = kuwoPick(round, info, scale) ?: return null
-        val rid = hit.s("MUSICRID")?.substringAfterLast('_')
-            ?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) } ?: return null
-        val resp = get(
-            round,
-            "http://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_$rid",
-            (2500 * scale).toLong(), true, mapOf("User-Agent" to "okhttp/3.10.0"),
-        ) ?: return null
-        return validUrl(Regex("""https?://[^\s$"]+""").find(resp.body)?.value)
     }
 
     /** 酷狗:搜索匹配后按音质依次试 sq/320/128 hash 的移动端 playInfo(付费歌返回空) */
@@ -450,10 +436,10 @@ object MusicSources {
     /**
      * 分层并发探测,第一个返回地址的立即采用并取消其余请求。
      * 第一层是实测快且稳的接口(oi/msls/qijieya/byfuns ID 直换链
-     * 1-2 秒,酷我搜索+换链约 1.8 秒),立即并发;第二层是慢的或
+     * 1-2 秒),立即并发;第二层是慢的或
      * 命中率低的(ddyr 慢但稳、bodian 多跳最慢、酷狗付费歌必失败、
      * 咪咕未验证),等第一层全部失败、或跑满 1.8 秒仍无命中才启动,
-     * 与第一层剩余请求继续赛跑——多数歌曲只发第一层 5 组请求,
+     * 与第一层剩余请求继续赛跑——多数歌曲只发第一层 4 组请求,
      * 不被慢接口拖累流量与耗电,取链时间仍等于最快命中者。
      * 两层都失败时自动第二轮放宽超时全量再探(弱网下收紧的超时
      * 很容易全军覆没,直接失败就会跳歌),仍全灭才返回 null。
@@ -509,7 +495,6 @@ object MusicSources {
             Callable { playable(round, srcMsls(round, songId, scale)) },
             Callable { playable(round, srcQijieya(round, songId, scale)) },
             Callable { playable(round, srcByfuns(round, songId, lossless, scale)) },
-            Callable { playable(round, srcKuwo(round, songId, scale)) },
         )
         val tier2: List<Callable<String?>> = listOf(
             Callable { playable(round, srcDdyr(round, songId, lossless, scale)) },
