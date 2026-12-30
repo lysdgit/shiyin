@@ -759,7 +759,9 @@ object JiehuiApi {
     /** 最近一次取链失败阶段(供播放失败提示,不含平台名) */
     @Volatile var lastFailure: String = ""
 
-    fun resolveStreamUrl(songId: Long, quality: String, force: Boolean = false): String {
+    fun resolveStreamUrl(
+        songId: Long, quality: String, force: Boolean = false, durationSec: Int = 0,
+    ): String {
         if (songId <= 0) {
             lastFailure = "歌曲信息缺失"
             return ""
@@ -773,7 +775,7 @@ object JiehuiApi {
                 resolvedUrlCache.remove(key, hit)
             }
         }
-        val fromSources = MusicSources.resolve(songId, quality)
+        val fromSources = MusicSources.resolve(songId, quality, durationSec * 1000L)
         if (fromSources == null) {
             // 官方回退地址不可靠(可能无权限/带时效),不进 2 小时长缓存:
             // 预取拿到坏地址缓存住,轮到播放会直接失败跳歌;不缓存则

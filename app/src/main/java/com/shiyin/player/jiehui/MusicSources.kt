@@ -410,14 +410,16 @@ object MusicSources {
 
     private data class SourceTask(val name: String, val run: (Round) -> String?)
 
-    private fun sourceTasks(songId: Long, lossless: Boolean, scale: Double): List<SourceTask> =
+    private fun sourceTasks(
+        songId: Long, lossless: Boolean, scale: Double, expectedMs: Long,
+    ): List<SourceTask> =
         listOf(
-            SourceTask("oi") { playable(it, srcOi(it, songId, scale)) },
-            SourceTask("msls") { playable(it, srcMsls(it, songId, scale)) },
-            SourceTask("qijieya") { playable(it, srcQijieya(it, songId, scale)) },
-            SourceTask("byfuns") { playable(it, srcByfuns(it, songId, lossless, scale)) },
-            SourceTask("bodian") { playable(it, srcBodian(it, songId, lossless, scale)) },
-            SourceTask("ddyr") { playable(it, srcDdyr(it, songId, lossless, scale)) },
+            SourceTask("oi") { playable(it, srcOi(it, songId, scale), expectedMs, lossless) },
+            SourceTask("msls") { playable(it, srcMsls(it, songId, scale), expectedMs, lossless) },
+            SourceTask("qijieya") { playable(it, srcQijieya(it, songId, scale), expectedMs, lossless) },
+            SourceTask("byfuns") { playable(it, srcByfuns(it, songId, lossless, scale), expectedMs, lossless) },
+            SourceTask("bodian") { playable(it, srcBodian(it, songId, lossless, scale), expectedMs, lossless) },
+            SourceTask("ddyr") { playable(it, srcDdyr(it, songId, lossless, scale), expectedMs, lossless) },
         )
 
     /**
@@ -429,26 +431,48 @@ object MusicSources {
      * 统计,几首歌内自动降级。两轮都失败返回 null。
      * quality: low / standard / high / lossless。
      */
-    fun resolve(songId: Long, quality: String): String? {
+    fun resolve(songId: Long, quality: String, expectedDurationMs: Long = 0L): String? {
         if (songId <= 0) return null
         val lossless = quality == "lossless"
+        // 期望时长优先用调用方传入的曲目时长,没有则用已缓存的歌曲信息
+        val expectedMs = if (expectedDurationMs > 0) expectedDurationMs
+            else infoCache[songId]?.durationMs ?: 0L
         resolveCount++
         val totalSamples = stats.values.sumOf { it.samples }
         val explore = resolveCount % 10 == 0
         val adaptive = totalSamples >= 5 && !explore
-        return probe(songId, lossless, scale = 1.0, budgetMs = 5000, adaptive = adaptive)
-            ?: probe(songId, lossless, scale = 1.6, budgetMs = 4500, adaptive = false)
+        return probe(songId, lossless, scale = 1.0, budgetMs = 5000, adaptive = adaptive, expectedMs)
+            ?: probe(songId, lossless, scale = 1.6, budgetMs = 4500, adaptive = false, expectedMs)
     }
 
     /** 最近一次取链诊断(供播放失败提示,不含平台名) */
     @Volatile var lastReport: String = ""
 
     /**
+     * 试听片段判定:歌曲本身超过 90 秒,而音频总大小按最低合理
+     * 码率估算也远不够整首时长,判定为约 30 秒试听片段。
+     * 阈值按音质分档且取得保守:非无损按 64kbps 下限
+     * (8000 字节/秒,试听 30 秒即使 320kbps 也只有约 1.2MB,
+     * 整首 4 分钟下限约 1.9MB);无损按 160kbps 下限
+     * (20000 字节/秒,兼容无损请求实际返回 320k mp3 的情况)。
+     * 歌曲本身短(<=90 秒)或时长/大小未知时不淘汰,避免误杀。
+     */
+    private fun isTrialClip(totalBytes: Long?, expectedMs: Long, lossless: Boolean): Boolean {
+        if (totalBytes == null || totalBytes <= 0) return false
+        val expectedSec = expectedMs / 1000
+        if (expectedSec <= 90) return false
+        val minBytesPerSec = if (lossless) 20_000L else 8_000L
+        return totalBytes < expectedSec * minBytesPerSec
+    }
+
+    /**
      * 直链验活:带播放同款请求头拉 1 字节,206/200 才算可播。
      * 首个返回的地址若已过期/403,不验活就会被采用并缓存,
      * 表现为接口明明有地址却播放失败、重试还中同一坏地址。
      */
-    private fun playable(round: Round, url: String?): String? {
+    private fun playable(
+        round: Round, url: String?, expectedMs: Long = 0L, lossless: Boolean = false,
+    ): String? {
         val u = validUrl(url) ?: return null
         val headers = mutableMapOf("Range" to "bytes=0-0")
         if (u.contains("music.126.net") || u.contains("music.163.com")) {
@@ -462,7 +486,15 @@ object MusicSources {
         round.calls.add(call)
         return try {
             call.execute().use { resp ->
-                if (resp.code == 206 || resp.code == 200) u else null
+                if (resp.code != 206 && resp.code != 200) return@use null
+                // 试听片段判定:总大小远小于整首应有大小则淘汰,
+                // 其他音源继续赛跑,不能让 30 秒试听顶替整首
+                // 206 时总大小在 Content-Range 里(Content-Length 只是 1 字节);
+                // 200 时 Content-Length 才是总大小。拿不到就不判定,防误杀
+                val total = resp.header("Content-Range")
+                    ?.substringAfterLast('/')?.toLongOrNull()
+                    ?: if (resp.code == 200) resp.header("Content-Length")?.toLongOrNull() else null
+                if (isTrialClip(total, expectedMs, lossless)) null else u
             }
         } catch (_: Exception) {
             null
@@ -477,9 +509,10 @@ object MusicSources {
 
     private fun probe(
         songId: Long, lossless: Boolean, scale: Double, budgetMs: Long, adaptive: Boolean,
+        expectedMs: Long,
     ): String? {
         val round = Round()
-        val all = sourceTasks(songId, lossless, scale)
+        val all = sourceTasks(songId, lossless, scale, expectedMs)
         // 分波次启动:自适应先跑最快 3 个,800ms 后其余;
         // 固定分层先跑第一层 5 个,1.5 秒后 ddyr 兜底
         val (wave1, wave2, wave2DelayMs) = if (adaptive) {

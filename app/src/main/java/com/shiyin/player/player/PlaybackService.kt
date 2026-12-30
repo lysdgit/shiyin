@@ -66,7 +66,8 @@ class PlaybackService : MediaSessionService() {
                 // 在线音乐:本地取链,已解析地址缓存(songId+音质,2 小时),
                 // 循环播放不重复请求;stale(播放失败重试)时失效缓存重新解析
                 val songId = uri.getQueryParameter("songId")?.toLongOrNull() ?: 0L
-                val resolved = JiehuiApi.resolveStreamUrl(songId, q, force = stale)
+                val dur = uri.getQueryParameter("dur")?.toIntOrNull() ?: 0
+                val resolved = JiehuiApi.resolveStreamUrl(songId, q, force = stale, durationSec = dur)
                 if (resolved.isBlank()) throw java.io.IOException("这首歌暂时无法播放")
                 return dataSpec.buildUpon()
                     .setUri(Uri.parse(resolved))
@@ -130,6 +131,42 @@ class PlaybackService : MediaSessionService() {
                 return
             }
             if (playbackState != Player.STATE_READY) return
+            // 试听片段兜底:歌曲本身超过 90 秒,实际音频却只有
+            // 45 秒以内,说明拿到的是约 30 秒试听,不能当正常播完。
+            // 失效缓存换源重试一次,仍是试听就跳下一首并提示
+            val curUri = player.currentMediaItem?.localConfiguration?.uri
+            val expectSec = curUri?.getQueryParameter("dur")?.toIntOrNull() ?: 0
+            if (curUri?.getQueryParameter("source") == "jiehui" && expectSec > 90 &&
+                player.duration in 1..45_000L
+            ) {
+                if (resolveRetries < 1) {
+                    resolveRetries++
+                    staleKeyOf(curUri)?.let { staleKeys.add(it) }
+                    internalSeekUntil = System.currentTimeMillis() + 2000
+                    player.seekTo(player.currentMediaItemIndex, 0)
+                    player.prepare()
+                    player.play()
+                } else {
+                    resolveRetries = 0
+                    failStreak++
+                    if (failStreak >= 3 || !player.hasNextMediaItem()) {
+                        failStreak = 0
+                        player.pause()
+                        Toast.makeText(
+                            this@PlaybackService, "连续播放失败,已暂停", Toast.LENGTH_SHORT,
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            this@PlaybackService, "播放失败(试听片段),跳到下一首", Toast.LENGTH_LONG,
+                        ).show()
+                        internalSeekUntil = System.currentTimeMillis() + 2000
+                        player.seekToNextMediaItem()
+                        player.prepare()
+                        player.play()
+                    }
+                }
+                return
+            }
             val mediaId = player.currentMediaItem?.mediaId ?: return
             if (readyCheckMediaId == mediaId) return
             readyCheckMediaId = mediaId

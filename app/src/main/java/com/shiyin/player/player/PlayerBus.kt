@@ -188,7 +188,7 @@ object PlayerBus {
         val songId: Long = next.songId ?: return
         val quality = AppStore.settings.value.quality
         val job = scope.launch(Dispatchers.IO) {
-            runCatching { JiehuiApi.resolveStreamUrl(songId, quality) }
+            runCatching { JiehuiApi.resolveStreamUrl(songId, quality, durationSec = next.duration) }
             val pending = synchronized(prefetchLock) {
                 val p = prefetchPendingIndex
                 prefetchPendingIndex = null
@@ -358,6 +358,7 @@ object PlayerBus {
             .appendQueryParameter("p", track.p.coerceAtLeast(1).toString())
             .appendQueryParameter("cid", (track.cid ?: 0L).toString())
             .appendQueryParameter("q", q)
+            .appendQueryParameter("dur", track.duration.toString())
             .build()
         val meta = MediaMetadata.Builder()
             .setTitle(track.title)
