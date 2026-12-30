@@ -991,6 +991,22 @@ fun JiehuiArtistPage(nav: NavHostController, artistId: Long) {
                 val r = com.shiyin.player.jiehui.JiehuiApi.artistAlbums(artistId, pageNo)
                 val known = albums.map { it.id }.toHashSet()
                 albums.addAll(r.items.filter { known.add(it.id) })
+                // 专辑封面异步补齐,不阻塞列表显示
+                if (r.items.any { it.cover.isNullOrBlank() }) {
+                    launch {
+                        val filled = runCatching {
+                            com.shiyin.player.jiehui.JiehuiApi.fillAlbumCovers(r.items)
+                        }.getOrNull() ?: return@launch
+                        val byId = filled.associateBy { it.id }
+                        for (i in albums.indices) {
+                            val cur = albums[i]
+                            val pic = byId[cur.id]?.cover
+                            if (cur.cover.isNullOrBlank() && !pic.isNullOrBlank()) {
+                                albums[i] = cur.copy(cover = pic)
+                            }
+                        }
+                    }
+                }
                 total = r.numResults
                 isEnd = r.isEnd || (total > 0 && albums.size >= total)
                 page = pageNo

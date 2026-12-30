@@ -134,6 +134,22 @@ fun SearchPage(nav: NavHostController) {
                     SearchState.albums.addAll(r.items.filter { known.add(it.id) })
                     SearchState.numResults = r.numResults
                     SearchState.isEnd = r.isEnd
+                    // 专辑封面异步补齐,不阻塞列表显示
+                    if (r.items.any { it.cover.isNullOrBlank() }) {
+                        launch {
+                            val filled = runCatching { JiehuiApi.fillAlbumCovers(r.items) }
+                                .getOrNull() ?: return@launch
+                            if (SearchState.keyword != kw) return@launch
+                            val byId = filled.associateBy { it.id }
+                            for (i in SearchState.albums.indices) {
+                                val cur = SearchState.albums[i]
+                                val pic = byId[cur.id]?.cover
+                                if (cur.cover.isNullOrBlank() && !pic.isNullOrBlank()) {
+                                    SearchState.albums[i] = cur.copy(cover = pic)
+                                }
+                            }
+                        }
+                    }
                 } else if (isJiehui && SearchState.type == "artist") {
                     val r = JiehuiApi.searchArtists(kw, pageNo)
                     if (fresh) SearchState.artists.clear()

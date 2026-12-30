@@ -555,7 +555,7 @@ object JiehuiApi {
     }
 
     /** 专辑列表缺封面时按专辑 id 逐个补(限并发 4,最多补一页),失败原样返回 */
-    private suspend fun fillAlbumCovers(albums: List<JiehuiAlbum>): List<JiehuiAlbum> {
+    suspend fun fillAlbumCovers(albums: List<JiehuiAlbum>): List<JiehuiAlbum> {
         val need = albums.filter { it.cover.isNullOrBlank() }.take(30)
         if (need.isEmpty()) return albums
         val sem = Semaphore(4)
@@ -613,16 +613,15 @@ object JiehuiApi {
     /* ---------------- 歌词 ---------------- */
 
     /**
-     * 歌词:在线音乐 /lyric 优先(用户要求显示在线音乐那边得到的歌词;
-     * 此前官方优先时在线歌词整批显示不出来),在线音乐拿不到/为空
-     * 再查官方 /api/song/lyric 备选。两边都返回 lrc.lyric
-     * (LRC 时间轴文本),解析为歌词行;都失败返回空(UI 显示「无字幕」)。
+     * 歌词:本地化后只查官方歌词接口 /api/song/lyric,返回 lrc.lyric
+     * (LRC 时间轴文本)及翻译/罗马音轨道;无歌词或请求失败返回空
+     * (UI 显示「无字幕」)。
      */
     suspend fun getLyrics(songId: Long): List<LyricLine> = getLyricsResult(songId).lines
 
     /**
-     * 带质量版:在线音乐成功=FULL;在线音乐失败/为空降级音乐平台=DEGRADED
-     * (LyricsStore 只短 TTL 缓存,之后会重试在线音乐);都失败=EMPTY。
+     * 带质量版:查到歌词=FULL(长缓存);无歌词/请求失败=EMPTY
+     * (LyricsStore 只负缓存 45 秒,之后可重试,不会把无歌词锁死)。
      */
     suspend fun getLyricsResult(songId: Long): LyricResult {
         val tracks = fetchLyrics(

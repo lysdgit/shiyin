@@ -74,7 +74,9 @@ object MusicSources {
         round.calls.add(call)
         return try {
             call.execute().use { resp ->
-                Resp(resp.header("Location"), resp.body?.string().orEmpty())
+                // 非 2xx/3xx 不采信:错误页里即使带 URL 文本也不能当直链
+                if (resp.code !in 200..399) null
+                else Resp(resp.header("Location"), resp.body?.string().orEmpty())
             }
         } catch (_: Exception) {
             null
@@ -134,23 +136,38 @@ object MusicSources {
     private fun upgradeHttps(url: String?): String? {
         if (url.isNullOrBlank() || !url.startsWith("http://", ignoreCase = true)) return url
         val host = url.substring(7).substringBefore('/').substringBefore(':').lowercase()
-        val known = listOf(".music.126.net", ".kuwo.cn", ".kugou.com", ".migu.cn")
-            .any { host.endsWith(it) } || host == "music.126.net"
+        // 只升级已实测支持 https 的 music.126.net;其他 CDN 子域名
+        // 是否支持 https 未验证,升级反而可能连不上,保留原样靠 cleartext
+        val known = host.endsWith(".music.126.net") || host == "music.126.net"
         return if (known) "https://" + url.substring(7) else url
+    }
+
+    /** 直链形态校验:http(s) + 带点主机名 + 无空白,防错误页文本被当直链缓存 */
+    private fun validUrl(url: String?): String? {
+        val u = url?.trim()?.takeIf { it.length in 12..2048 } ?: return null
+        if (u.any { it.isWhitespace() }) return null
+        val rest = when {
+            u.startsWith("https://", ignoreCase = true) -> u.substring(8)
+            u.startsWith("http://", ignoreCase = true) -> u.substring(7)
+            else -> return null
+        }
+        val host = rest.substringBefore('/').substringBefore(':')
+        if (!host.contains('.') || host.startsWith('.') || host.endsWith('.')) return null
+        return upgradeHttps(u)
     }
 
     /** 从响应里取音频地址:优先重定向 Location,其次 JSON 的 url / data[0].url,最后裸文本 */
     private fun pickUrl(resp: Resp?): String? {
         resp ?: return null
-        resp.location?.takeIf { it.startsWith("http") }?.let { return upgradeHttps(it) }
+        validUrl(resp.location)?.let { return it }
         val root = parse(resp.body)
-        root.s("url")?.takeIf { it.startsWith("http") }?.let { return upgradeHttps(it) }
-        root.a("data").firstOrNull().s("url")?.takeIf { it.startsWith("http") }?.let { return upgradeHttps(it) }
+        validUrl(root.s("url"))?.let { return it }
+        validUrl(root.a("data").firstOrNull().s("url"))?.let { return it }
         // oi:{"data":{"items":[{"url":...}]}},data 是对象不是数组
-        root.o("data").a("items").firstOrNull().s("url")
-            ?.takeIf { it.startsWith("http") }?.let { return upgradeHttps(it) }
-        root.o("data").s("url")?.takeIf { it.startsWith("http") }?.let { return upgradeHttps(it) }
-        return upgradeHttps(resp.body.trim().takeIf { it.startsWith("http") })
+        validUrl(root.o("data").a("items").firstOrNull().s("url"))?.let { return it }
+        validUrl(root.o("data").s("url"))?.let { return it }
+        // 裸文本只认整段就是一条 URL,不从错误页里抠链接
+        return validUrl(resp.body.trim())
     }
 
     /* ---------------- 各接口适配 ---------------- */
@@ -201,37 +218,46 @@ object MusicSources {
 
     private val infoCache = ConcurrentHashMap<Long, SongInfo>()
 
+    // 同一 songId 并发去重:64 把条带锁,酷我/bodian/酷狗/咪咕同时
+    // 要元信息时只发一次 detail,其余等锁后命中缓存(失败则各自重试)
+    private val infoLocks = Array(64) { Any() }
+
     private fun songInfo(round: Round, id: Long, scale: Double): SongInfo? {
         infoCache[id]?.let { return it }
-        val resp = get(round, "https://music.163.com/api/song/detail/?ids=[$id]", (3000 * scale).toLong(), true,
-            mapOf("Referer" to "https://music.163.com/")) ?: return null
-        val song = parse(resp.body).a("songs").firstOrNull() ?: return null
-        val name = song.s("name")?.takeIf { it.isNotBlank() } ?: return null
-        val artistList = song.a("artists").ifEmpty { song.a("ar") }
-        val artists = artistList.mapNotNull { it.s("name") }.joinToString(" ")
-        val duration = song.l("duration") ?: song.l("dt") ?: 0L
-        val info = SongInfo(name, artists, duration)
-        if (infoCache.size > 512) infoCache.clear()
-        infoCache[id] = info
-        return info
+        synchronized(infoLocks[(id and 63).toInt()]) {
+            infoCache[id]?.let { return it }
+            val resp = get(round, "https://music.163.com/api/song/detail/?ids=[$id]", (3000 * scale).toLong(), true,
+                mapOf("Referer" to "https://music.163.com/")) ?: return null
+            val song = parse(resp.body).a("songs").firstOrNull() ?: return null
+            val name = song.s("name")?.takeIf { it.isNotBlank() } ?: return null
+            val artistList = song.a("artists").ifEmpty { song.a("ar") }
+            val artists = artistList.mapNotNull { it.s("name") }.joinToString(" ")
+            val duration = song.l("duration") ?: song.l("dt") ?: 0L
+            val info = SongInfo(name, artists, duration)
+            if (infoCache.size > 512) infoCache.clear()
+            infoCache[id] = info
+            return info
+        }
     }
 
-    /** 酷我搜索挑一条:前 5 条里时长相差 5 秒内的第一条,否则第一条(避开伴奏/翻唱版) */
-    private fun kuwoPick(round: Round, keyword: String, durationMs: Long, scale: Double): JsonElement? {
+    /**
+     * 酷我搜索挑一条:前 10 条里歌名一致、且时长可比时相差 5 秒内
+     * 才采信;不符直接返回 null,不回退第一条乱播(防翻唱/伴奏串歌)。
+     */
+    private fun kuwoPick(round: Round, info: SongInfo, scale: Double): JsonElement? {
+        val keyword = "${info.name} ${info.artists}".trim()
         val url = "http://search.kuwo.cn/r.s?&correct=1&vipver=1&stype=comprehensive" +
             "&encoding=utf8&rformat=json&mobi=1&show_copyright_off=1&searchapi=6&all=" +
             URLEncoder.encode(keyword, "UTF-8")
         val resp = get(round, url, (3000 * scale).toLong(), false) ?: return null
         val content = (parse(resp.body).o("content") as? JsonArray)?.toList().orEmpty()
         val items = content.getOrNull(1).o("musicpage").a("abslist")
-        if (items.isEmpty()) return null
-        for (item in items.take(5)) {
+        return items.take(10).firstOrNull { item ->
+            if (!nameMatches(item.s("SONGNAME"), info.name)) return@firstOrNull false
             val seconds = item.l("DURATION") ?: 0L
-            if (seconds != 0L && durationMs != 0L &&
-                kotlin.math.abs(seconds * 1000 - durationMs) < 5000
-            ) return item
+            seconds == 0L || info.durationMs == 0L ||
+                kotlin.math.abs(seconds * 1000 - info.durationMs) < 5000
         }
-        return items.first()
     }
 
     /** 接口签名:query 去掉非字母数字后排序,拼固定盐与路径后取 md5 */
@@ -280,7 +306,7 @@ object MusicSources {
 
     private fun srcBodian(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
         val info = songInfo(round, id, scale) ?: return null
-        val hit = kuwoPick(round, "${info.name} ${info.artists}".trim(), info.durationMs, scale) ?: return null
+        val hit = kuwoPick(round, info, scale) ?: return null
         val rid = hit.s("MUSICRID")?.substringAfterLast('_')?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
             ?: return null
         val br = if (lossless) "2000kflac" else "320kmp3"
@@ -291,8 +317,7 @@ object MusicSources {
             bodianUnlock(round, scale, force = attempt > 0)
             val playUrl = bodianSign("http://bd-api.kuwo.cn/api/play/music/v2/audioUrl?&br=$br&musicId=$rid")
             val resp = get(round, playUrl, (4000 * scale).toLong(), true, headers)
-            val url = parse(resp?.body.orEmpty()).o("data").s("audioUrl")
-            if (!url.isNullOrBlank() && url.startsWith("http")) return upgradeHttps(url)
+            validUrl(parse(resp?.body.orEmpty()).o("data").s("audioUrl"))?.let { return it }
         }
         return null
     }
@@ -321,10 +346,7 @@ object MusicSources {
     /** 酷我独立音源:搜索匹配后 antiserver 换链(mp3),与 bodian 签名路径互补 */
     private fun srcKuwo(round: Round, id: Long, scale: Double): String? {
         val info = songInfo(round, id, scale) ?: return null
-        val hit = kuwoPick(round, "${info.name} ${info.artists}".trim(), info.durationMs, scale)
-            ?: return null
-        // kuwoPick 时长不符时会回退第一条,这里再校验歌名防串歌
-        if (!nameMatches(hit.s("SONGNAME"), info.name)) return null
+        val hit = kuwoPick(round, info, scale) ?: return null
         val rid = hit.s("MUSICRID")?.substringAfterLast('_')
             ?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) } ?: return null
         val resp = get(
@@ -332,7 +354,7 @@ object MusicSources {
             "http://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_$rid",
             (2500 * scale).toLong(), true, mapOf("User-Agent" to "okhttp/3.10.0"),
         ) ?: return null
-        return upgradeHttps(Regex("""https?://[^\s$"]+""").find(resp.body)?.value)
+        return validUrl(Regex("""https?://[^\s$"]+""").find(resp.body)?.value)
     }
 
     /** 酷狗:搜索匹配后按音质依次试 sq/320/128 hash 的移动端 playInfo(付费歌返回空) */
@@ -346,12 +368,13 @@ object MusicSources {
         ) ?: return null
         val items = parse(resp.body).o("data").a("info")
         if (items.isEmpty()) return null
-        val hit = items.take(5).firstOrNull { item ->
+        // 歌名一致、时长可比时相差 5 秒内才采信,不回退第一条
+        val hit = items.take(10).firstOrNull { item ->
+            if (!nameMatches(item.s("songname"), info.name)) return@firstOrNull false
             val seconds = item.l("duration") ?: 0L
-            seconds != 0L && info.durationMs != 0L &&
-                kotlin.math.abs(seconds * 1000 - info.durationMs) < 5000 &&
-                nameMatches(item.s("songname"), info.name)
-        } ?: items.first().takeIf { nameMatches(it.s("songname"), info.name) } ?: return null
+            seconds == 0L || info.durationMs == 0L ||
+                kotlin.math.abs(seconds * 1000 - info.durationMs) < 5000
+        } ?: return null
         val hashes = listOfNotNull(
             if (lossless) hit.s("sqhash") else null,
             hit.s("320hash"), hit.s("hash"),
@@ -363,8 +386,7 @@ object MusicSources {
                 "http://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$hash",
                 (2500 * scale).toLong(), true,
             ) ?: continue
-            val url = parse(play.body).s("url")
-            if (!url.isNullOrBlank() && url.startsWith("http")) return upgradeHttps(url)
+            validUrl(parse(play.body).s("url"))?.let { return it }
         }
         return null
     }
@@ -395,8 +417,14 @@ object MusicSources {
         ) ?: return null
         val items = parse(resp.body).o("songResultData").a("result")
             .filter { !it.s("id").isNullOrBlank() }
-        val hit = items.take(5).firstOrNull { nameMatches(it.s("name"), info.name) }
-            ?: return null
+        val hit = items.take(10).firstOrNull { item ->
+            if (!nameMatches(item.s("name"), info.name)) return@firstOrNull false
+            val durMs = item.l("durationMs")
+                ?: item.l("duration")?.let { if (it > 10000) it else it * 1000 }
+                ?: 0L
+            durMs == 0L || info.durationMs == 0L ||
+                kotlin.math.abs(durMs - info.durationMs) < 5000
+        } ?: return null
         val songId = hit.s("id") ?: return null
         val formats = if (lossless) listOf("SQ", "HQ", "PQ") else listOf("HQ", "PQ")
         for (format in formats) {
@@ -410,10 +438,9 @@ object MusicSources {
                 mapOf("channel" to "014000D"),
             ) ?: continue
             val data = parse(play.body).o("data")
-            val url = data.s("url")
-            if (data.s("audioFormatType") == format &&
-                !url.isNullOrBlank() && url.startsWith("http")
-            ) return upgradeHttps(url)
+            if (data.s("audioFormatType") == format) {
+                validUrl(data.s("url"))?.let { return it }
+            }
         }
         return null
     }
@@ -435,8 +462,11 @@ object MusicSources {
     fun resolve(songId: Long, quality: String): String? {
         if (songId <= 0) return null
         val lossless = quality == "lossless"
-        return probe(songId, lossless, scale = 1.0, budgetMs = 5000, tiered = true)
-            ?: probe(songId, lossless, scale = 2.2, budgetMs = 8000, tiered = false)
+        // 坏歌等待预算:单次取链两轮共约 7 秒,播放器再重试 1 次,
+        // 全灭约 14 秒跳过,不再叠乘到几十秒。代价是弱网下第二轮
+        // 放宽幅度变小,极慢的接口可能来不及返回——靠播放器重试兜底
+        return probe(songId, lossless, scale = 1.0, budgetMs = 3500, tiered = true)
+            ?: probe(songId, lossless, scale = 1.6, budgetMs = 3500, tiered = false)
     }
 
     private fun probe(
@@ -470,7 +500,7 @@ object MusicSources {
             }
             val start = System.currentTimeMillis()
             val deadline = start + budgetMs
-            val tier2At = start + 1800
+            val tier2At = start + 1500
             while (completed < submitted || !tier2Started) {
                 val now = System.currentTimeMillis()
                 if (now >= deadline) return null
@@ -499,7 +529,7 @@ object MusicSources {
                 }
                 completed++
                 val url = runCatching { done.get() }.getOrNull()
-                if (!url.isNullOrBlank()) return upgradeHttps(url)
+                validUrl(url)?.let { return it }
                 // 第一层全部失败,不等 1.8 秒,立即启动第二层
                 if (!tier2Started && completed >= tier1.size) {
                     tier2.forEach { completion.submit(it) }

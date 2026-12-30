@@ -1,6 +1,8 @@
 package com.shiyin.player.player
 
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -40,6 +42,8 @@ class PlaybackService : MediaSessionService() {
     private var lastErrorPositionMs = 0L
     /** 本服务自己发起的重试/跳歌 seek 时间窗,避免被误判为手动切歌清计数 */
     private var internalSeekUntil = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var readyCheckMediaId: String? = null
 
     private fun staleKeyOf(uri: Uri): String? {
         val source = uri.getQueryParameter("source") ?: "bilibili"
@@ -119,6 +123,29 @@ class PlaybackService : MediaSessionService() {
     }
 
     private val errorListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_ENDED) {
+                // 正常播完整单:之前的失败不算连续失败
+                failStreak = 0
+                return
+            }
+            if (playbackState != Player.STATE_READY) return
+            val mediaId = player.currentMediaItem?.mediaId ?: return
+            if (readyCheckMediaId == mediaId) return
+            readyCheckMediaId = mediaId
+            val startPos = player.currentPosition
+            // READY 只说明能播,播过约 3 秒才算成功播放并清连败计数;
+            // 刚 READY 就出错的坏歌不会把计数误清
+            mainHandler.postDelayed({
+                if (player.currentMediaItem?.mediaId == mediaId && player.isPlaying &&
+                    player.currentPosition - startPos >= 3000
+                ) {
+                    failStreak = 0
+                }
+                if (readyCheckMediaId == mediaId) readyCheckMediaId = null
+            }, 3500)
+        }
+
         override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
             // 手动切歌视为新一轮:清失败计数。自动跳歌(AUTO)绝不能清,
             // 否则 failStreak 永远累不到 3,坏歌会静默连跳不停
@@ -157,7 +184,10 @@ class PlaybackService : MediaSessionService() {
                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
             )
-            if (canRetry && resolveRetries < 2) {
+            // 在线音乐取链本身已含两轮探测,播放器只再重试 1 次,
+            // 避免坏歌等待叠乘(目标 15 秒内跳过);B站保持 2 次
+            val maxRetries = if (uri?.getQueryParameter("source") == "jiehui") 1 else 2
+            if (canRetry && resolveRetries < maxRetries) {
                 // 直链过期/403/瞬时网络错误:失效缓存、保留进度重新取链
                 resolveRetries++
                 staleKeyOf(uri)?.let { staleKeys.add(it) }

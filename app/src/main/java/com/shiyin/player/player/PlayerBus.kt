@@ -162,13 +162,23 @@ object PlayerBus {
     }
 
     private var prefetchJob: Job? = null
+    /** 预取单飞:阻塞式取链取消不掉,快速切歌只保留最新一个待预取下标 */
+    private var prefetchPendingIndex: Int? = null
+    private val prefetchLock = Any()
 
     /**
      * 预取下一首在线曲目的播放地址(只缓存地址,不缓存音频):
      * 当前曲播放期间后台解析,自动切歌时命中缓存不用再等取链。
      */
     private fun prefetchNext(currentIndex: Int) {
-        prefetchJob?.cancel()
+        synchronized(prefetchLock) {
+            if (prefetchJob?.isActive == true) {
+                // 旧预取还在阻塞取链(取消不掉),不堆积新任务,
+                // 只记最新下标,旧的跑完再预取最新的
+                prefetchPendingIndex = currentIndex
+                return
+            }
+        }
         val q = AppStore.queue.value
         if (q.tracks.size < 2) return
         val next: Track = q.tracks.getOrNull(currentIndex + 1)
@@ -177,9 +187,16 @@ object PlayerBus {
         if (!next.isJiehui) return
         val songId: Long = next.songId ?: return
         val quality = AppStore.settings.value.quality
-        prefetchJob = scope.launch(Dispatchers.IO) {
+        val job = scope.launch(Dispatchers.IO) {
             runCatching { JiehuiApi.resolveStreamUrl(songId, quality) }
+            val pending = synchronized(prefetchLock) {
+                val p = prefetchPendingIndex
+                prefetchPendingIndex = null
+                p
+            }
+            if (pending != null && pending != currentIndex) prefetchNext(pending)
         }
+        synchronized(prefetchLock) { prefetchJob = job }
     }
 
     /**
