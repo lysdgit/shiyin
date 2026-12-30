@@ -15,7 +15,8 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:theme="@style/Theme.Shiyin"
         android:allowBackup="true"
-        android:supportsRtl="true">
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"

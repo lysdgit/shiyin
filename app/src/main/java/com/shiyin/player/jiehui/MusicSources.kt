@@ -124,18 +124,33 @@ object MusicSources {
     private fun JsonElement?.l(key: String): Long? =
         ((this as? JsonObject)?.get(key) as? JsonPrimitive)?.content?.toDoubleOrNull()?.toLong()
 
+
+    /**
+     * 音频直链升级 https:多个接口返回 http://m70x.music.126.net 明文直链,
+     * Android 9+ 默认禁 cleartext,ExoPlayer 会直接拦截表现为播放失败
+     * (Manifest 已放行 cleartext 兜底,这里再把支持 https 的已知 CDN
+     * 域名升级,减少明文依赖;未知域名保留原样靠 cleartext 放行)。
+     */
+    private fun upgradeHttps(url: String?): String? {
+        if (url.isNullOrBlank() || !url.startsWith("http://", ignoreCase = true)) return url
+        val host = url.substring(7).substringBefore('/').substringBefore(':').lowercase()
+        val known = listOf(".music.126.net", ".kuwo.cn", ".kugou.com", ".migu.cn")
+            .any { host.endsWith(it) } || host == "music.126.net"
+        return if (known) "https://" + url.substring(7) else url
+    }
+
     /** 从响应里取音频地址:优先重定向 Location,其次 JSON 的 url / data[0].url,最后裸文本 */
     private fun pickUrl(resp: Resp?): String? {
         resp ?: return null
-        resp.location?.takeIf { it.startsWith("http") }?.let { return it }
+        resp.location?.takeIf { it.startsWith("http") }?.let { return upgradeHttps(it) }
         val root = parse(resp.body)
-        root.s("url")?.takeIf { it.startsWith("http") }?.let { return it }
-        root.a("data").firstOrNull().s("url")?.takeIf { it.startsWith("http") }?.let { return it }
+        root.s("url")?.takeIf { it.startsWith("http") }?.let { return upgradeHttps(it) }
+        root.a("data").firstOrNull().s("url")?.takeIf { it.startsWith("http") }?.let { return upgradeHttps(it) }
         // oi:{"data":{"items":[{"url":...}]}},data 是对象不是数组
         root.o("data").a("items").firstOrNull().s("url")
-            ?.takeIf { it.startsWith("http") }?.let { return it }
-        root.o("data").s("url")?.takeIf { it.startsWith("http") }?.let { return it }
-        return resp.body.trim().takeIf { it.startsWith("http") }
+            ?.takeIf { it.startsWith("http") }?.let { return upgradeHttps(it) }
+        root.o("data").s("url")?.takeIf { it.startsWith("http") }?.let { return upgradeHttps(it) }
+        return upgradeHttps(resp.body.trim().takeIf { it.startsWith("http") })
     }
 
     /* ---------------- 各接口适配 ---------------- */
@@ -277,7 +292,7 @@ object MusicSources {
             val playUrl = bodianSign("http://bd-api.kuwo.cn/api/play/music/v2/audioUrl?&br=$br&musicId=$rid")
             val resp = get(round, playUrl, (4000 * scale).toLong(), true, headers)
             val url = parse(resp?.body.orEmpty()).o("data").s("audioUrl")
-            if (!url.isNullOrBlank() && url.startsWith("http")) return url
+            if (!url.isNullOrBlank() && url.startsWith("http")) return upgradeHttps(url)
         }
         return null
     }
@@ -317,7 +332,7 @@ object MusicSources {
             "http://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_$rid",
             (2500 * scale).toLong(), true, mapOf("User-Agent" to "okhttp/3.10.0"),
         ) ?: return null
-        return Regex("""https?://[^\s$"]+""").find(resp.body)?.value
+        return upgradeHttps(Regex("""https?://[^\s$"]+""").find(resp.body)?.value)
     }
 
     /** 酷狗:搜索匹配后按音质依次试 sq/320/128 hash 的移动端 playInfo(付费歌返回空) */
@@ -349,7 +364,7 @@ object MusicSources {
                 (2500 * scale).toLong(), true,
             ) ?: continue
             val url = parse(play.body).s("url")
-            if (!url.isNullOrBlank() && url.startsWith("http")) return url
+            if (!url.isNullOrBlank() && url.startsWith("http")) return upgradeHttps(url)
         }
         return null
     }
@@ -398,7 +413,7 @@ object MusicSources {
             val url = data.s("url")
             if (data.s("audioFormatType") == format &&
                 !url.isNullOrBlank() && url.startsWith("http")
-            ) return url
+            ) return upgradeHttps(url)
         }
         return null
     }
@@ -484,7 +499,7 @@ object MusicSources {
                 }
                 completed++
                 val url = runCatching { done.get() }.getOrNull()
-                if (!url.isNullOrBlank()) return url
+                if (!url.isNullOrBlank()) return upgradeHttps(url)
                 // 第一层全部失败,不等 1.8 秒,立即启动第二层
                 if (!tier2Started && completed >= tier1.size) {
                     tier2.forEach { completion.submit(it) }
