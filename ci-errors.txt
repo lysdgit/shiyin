@@ -1,14 +1,14 @@
-> Task :app:checkReleaseDuplicateClasses
 > Task :app:generateReleaseBuildConfig
-> Task :app:generateReleaseResources
+> Task :app:checkReleaseDuplicateClasses
 
 > Task :app:stripReleaseDebugSymbols
 Unable to strip the following libraries, packaging them as they are: libandroidx.graphics.path.so. Run with --info option to learn more.
 
-> Task :app:packageReleaseResources
+> Task :app:generateReleaseResources
 > Task :app:extractReleaseNativeSymbolTables
-> Task :app:processReleaseNavigationResources
+> Task :app:packageReleaseResources
 > Task :app:mergeReleaseNativeDebugMetadata NO-SOURCE
+> Task :app:processReleaseNavigationResources
 > Task :app:javaPreCompileRelease
 > Task :app:mergeReleaseArtProfile
 > Task :app:parseReleaseLocalResources
@@ -22,24 +22,24 @@ Unable to strip the following libraries, packaging them as they are: libandroidx
 > Task :app:processReleaseMainManifest
 > Task :app:processReleaseManifest
 > Task :app:extractProguardFiles
-> Task :app:processReleaseManifestForPackage
 > Task :app:mergeReleaseStartupProfile
+> Task :app:processReleaseManifestForPackage
 > Task :app:generateReleaseAssets UP-TO-DATE
 > Task :app:mergeReleaseAssets
 > Task :app:compressReleaseAssets
 > Task :app:extractReleaseVersionControlInfo
 > Task :app:collectReleaseDependencies
-> Task :app:processReleaseResources
 > Task :app:sdkReleaseDependencyData
 > Task :app:validateSigningRelease
 > Task :app:writeReleaseAppMetadata
+> Task :app:processReleaseResources
 > Task :app:writeReleaseSigningConfigVersions
 
-> Task :app:compileReleaseKotlin
-e: file:///home/runner/work/shiyin/shiyin/app/src/main/java/com/shiyin/player/bili/BiliApi.kt:817:19 Argument type mismatch: actual type is 'Long?', but 'Long' was expected.
-
 > Task :app:compileReleaseKotlin FAILED
-gradle/actions: Writing build results to /home/runner/work/_temp/.gradle-actions/build-results/__run_2-1797766340458.json
+e: file:///home/runner/work/shiyin/shiyin/app/src/main/java/com/shiyin/player/player/PlayerBus.kt:177:18 Only safe (?.) or non-null asserted (!!.) calls are allowed on a nullable receiver of type 'Track?'.
+e: file:///home/runner/work/shiyin/shiyin/app/src/main/java/com/shiyin/player/player/PlayerBus.kt:177:35 Only safe (?.) or non-null asserted (!!.) calls are allowed on a nullable receiver of type 'Track?'.
+e: file:///home/runner/work/shiyin/shiyin/app/src/main/java/com/shiyin/player/player/PlayerBus.kt:180:58 Only safe (?.) or non-null asserted (!!.) calls are allowed on a nullable receiver of type 'Track?'.
+gradle/actions: Writing build results to /home/runner/work/_temp/.gradle-actions/build-results/__run_2-1798646789987.json
 
 [Incubating] Problems report is available at: file:///home/runner/work/shiyin/shiyin/build/reports/problems/problems-report.html
 
@@ -56,5 +56,5 @@ Execution failed for task ':app:compileReleaseKotlin' (registered by plugin 'com
 > Run with --scan to get full insights from a Build Scan (powered by Develocity).
 > Get more help at https://help.gradle.org.
 
-BUILD FAILED in 32s
+BUILD FAILED in 25s
 35 actionable tasks: 34 executed, 1 up-to-date
