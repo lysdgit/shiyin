@@ -174,7 +174,7 @@ object MusicSources {
 
     private fun srcByfuns(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
         val level = if (lossless) "lossless" else "exhigh"
-        return pickUrl(get(round, "https://api.byfuns.top/1/?id=$id&level=$level", (2000 * scale).toLong(), false))
+        return pickUrl(get(round, "https://api.byfuns.top/1/?id=$id&level=$level", (3000 * scale).toLong(), false))
     }
 
     private fun srcDdyr(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
@@ -195,10 +195,10 @@ object MusicSources {
         twoStage(round, "https://api.msls1441.com/?type=url&id=$id", (2500 * scale).toLong())
 
     private fun srcOi(round: Round, id: Long, scale: Double): String? =
-        pickUrl(get(round, "https://oiapi.net/api/Music_163?id=$id", (1500 * scale).toLong(), true))
+        pickUrl(get(round, "https://oiapi.net/api/Music_163?id=$id", (3000 * scale).toLong(), true))
 
     private fun srcQijieya(round: Round, id: Long, scale: Double): String? =
-        twoStage(round, "https://api.qijieya.cn/meting/?type=url&id=$id", (1500 * scale).toLong())
+        twoStage(round, "https://api.qijieya.cn/meting/?type=url&id=$id", (3000 * scale).toLong())
 
     /* ---------------- 酷我兜底(下架歌曲也能拿到) ---------------- */
 
@@ -465,8 +465,39 @@ object MusicSources {
         // 坏歌等待预算:单次取链两轮共约 7 秒,播放器再重试 1 次,
         // 全灭约 14 秒跳过,不再叠乘到几十秒。代价是弱网下第二轮
         // 放宽幅度变小,极慢的接口可能来不及返回——靠播放器重试兜底
-        return probe(songId, lossless, scale = 1.0, budgetMs = 3500, tiered = true)
-            ?: probe(songId, lossless, scale = 1.6, budgetMs = 3500, tiered = false)
+        return probe(songId, lossless, scale = 1.0, budgetMs = 5000, tiered = true)
+            ?: probe(songId, lossless, scale = 1.6, budgetMs = 4500, tiered = false)
+    }
+
+    /** 最近一次取链诊断(供播放失败提示,不含平台名) */
+    @Volatile var lastReport: String = ""
+
+    /**
+     * 直链验活:带播放同款请求头拉 1 字节,206/200 才算可播。
+     * 首个返回的地址若已过期/403,不验活就会被采用并缓存,
+     * 表现为接口明明有地址却播放失败、重试还中同一坏地址。
+     */
+    private fun playable(round: Round, url: String?): String? {
+        val u = validUrl(url) ?: return null
+        val headers = mutableMapOf("Range" to "bytes=0-0")
+        if (u.contains("music.126.net") || u.contains("music.163.com")) {
+            headers["Referer"] = "https://music.163.com/"
+        }
+        val req = Request.Builder().url(u)
+            .header("User-Agent", BiliApi.UA)
+            .apply { headers.forEach { (k, v) -> header(k, v) } }
+            .build()
+        val call = client(3000, true).newCall(req)
+        round.calls.add(call)
+        return try {
+            call.execute().use { resp ->
+                if (resp.code == 206 || resp.code == 200) u else null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            round.calls.remove(call)
+        }
     }
 
     private fun probe(
@@ -474,17 +505,17 @@ object MusicSources {
     ): String? {
         val round = Round()
         val tier1: List<Callable<String?>> = listOf(
-            Callable { srcOi(round, songId, scale) },
-            Callable { srcMsls(round, songId, scale) },
-            Callable { srcQijieya(round, songId, scale) },
-            Callable { srcByfuns(round, songId, lossless, scale) },
-            Callable { srcKuwo(round, songId, scale) },
+            Callable { playable(round, srcOi(round, songId, scale)) },
+            Callable { playable(round, srcMsls(round, songId, scale)) },
+            Callable { playable(round, srcQijieya(round, songId, scale)) },
+            Callable { playable(round, srcByfuns(round, songId, lossless, scale)) },
+            Callable { playable(round, srcKuwo(round, songId, scale)) },
         )
         val tier2: List<Callable<String?>> = listOf(
-            Callable { srcDdyr(round, songId, lossless, scale) },
-            Callable { srcBodian(round, songId, lossless, scale) },
-            Callable { srcKugou(round, songId, lossless, scale) },
-            Callable { srcMigu(round, songId, lossless, scale) },
+            Callable { playable(round, srcDdyr(round, songId, lossless, scale)) },
+            Callable { playable(round, srcBodian(round, songId, lossless, scale)) },
+            Callable { playable(round, srcKugou(round, songId, lossless, scale)) },
+            Callable { playable(round, srcMigu(round, songId, lossless, scale)) },
             Callable { srcUnm() },
         )
         val pool = Executors.newFixedThreadPool(tier1.size + tier2.size)

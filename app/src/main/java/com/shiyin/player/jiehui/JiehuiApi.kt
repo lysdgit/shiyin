@@ -756,8 +756,14 @@ object JiehuiApi {
      * 全部失败返回空串,由播放器走现有失败重试/跳曲逻辑。
      * 阻塞调用:只在播放器 DataSource 线程或 IO 线程使用。
      */
+    /** 最近一次取链失败阶段(供播放失败提示,不含平台名) */
+    @Volatile var lastFailure: String = ""
+
     fun resolveStreamUrl(songId: Long, quality: String, force: Boolean = false): String {
-        if (songId <= 0) return ""
+        if (songId <= 0) {
+            lastFailure = "歌曲信息缺失"
+            return ""
+        }
         val key = "$songId|${brOf(quality)}"
         if (force) {
             resolvedUrlCache.remove(key)
@@ -772,7 +778,9 @@ object JiehuiApi {
             // 官方回退地址不可靠(可能无权限/带时效),不进 2 小时长缓存:
             // 预取拿到坏地址缓存住,轮到播放会直接失败跳歌;不缓存则
             // 播放时重新探测多源,还有机会拿到正常地址
-            return officialUrl(songId, quality) ?: ""
+            val official = officialUrl(songId, quality)
+            if (official.isNullOrBlank()) lastFailure = "取链失败(各接口无可用地址)"
+            return official ?: ""
         }
         val resolved = fromSources
         if (resolvedUrlCache.size > 256) {

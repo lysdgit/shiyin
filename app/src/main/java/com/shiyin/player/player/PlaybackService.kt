@@ -206,10 +206,13 @@ class PlaybackService : MediaSessionService() {
                 player.pause()
                 Toast.makeText(this@PlaybackService, "连续播放失败,已暂停", Toast.LENGTH_SHORT).show()
             } else if (player.hasNextMediaItem()) {
+                val stage = if (uri?.getQueryParameter("source") == "jiehui" &&
+                    JiehuiApi.lastFailure.isNotBlank()
+                ) JiehuiApi.lastFailure else "直链播放失败"
                 Toast.makeText(
                     this@PlaybackService,
-                    if (title.isNullOrBlank()) "播放失败,跳到下一首" else "《$title》播放失败,跳到下一首",
-                    Toast.LENGTH_SHORT,
+                    "播放失败($stage,错误码${error.errorCode}),跳到下一首",
+                    Toast.LENGTH_LONG,
                 ).show()
                 internalSeekUntil = System.currentTimeMillis() + 2000
                 player.seekToNextMediaItem()
@@ -217,7 +220,11 @@ class PlaybackService : MediaSessionService() {
                 player.play()
             } else {
                 player.pause()
-                Toast.makeText(this@PlaybackService, "播放失败", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this@PlaybackService,
+                    "播放失败(错误码${error.errorCode})",
+                    Toast.LENGTH_LONG,
+                ).show()
             }
         }
     }
