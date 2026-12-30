@@ -544,26 +544,34 @@ fun SettingsTab() {
             // 再点 6 次隐藏;状态只在本次打开设置页期间有效,不持久化
             var showSourceStats by remember { mutableStateOf(false) }
             var versionClicks by remember { mutableStateOf(0) }
+            var lastVersionClickAt by remember { mutableStateOf(0L) }
             if (versionInfo != null) {
                 Column(
-                    Modifier.clickable {
+                    // 点击区域铺满整行并加上下内边距,避免只点中文字宽度才计数;
+                    // padding 放在 clickable 之后,内边距区域也算点击范围
+                    Modifier.fillMaxWidth().clickable {
+                        // 2 秒内连续点击才计数,间隔超时重新开始,避免日常误触攒次数
+                        val now = System.currentTimeMillis()
+                        if (now - lastVersionClickAt > 2000) versionClicks = 0
+                        lastVersionClickAt = now
                         versionClicks++
                         if (versionClicks >= 6) {
                             versionClicks = 0
+                            lastVersionClickAt = 0L
                             showSourceStats = !showSourceStats
                             Toast.makeText(
                                 versionCtx,
                                 if (showSourceStats) "已显示音源统计" else "已隐藏音源统计",
                                 Toast.LENGTH_SHORT,
                             ).show()
-                        } else if (versionClicks >= 3) {
+                        } else if (versionClicks >= 2) {
                             Toast.makeText(
                                 versionCtx,
                                 "再点 ${6 - versionClicks} 次${if (showSourceStats) "隐藏" else "显示"}音源统计",
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
-                    }
+                    }.padding(vertical = 12.dp)
                 ) {
                     Text(
                         "版本 v${versionInfo.first}(构建 ${versionInfo.second})",
