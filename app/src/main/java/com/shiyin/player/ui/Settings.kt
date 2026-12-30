@@ -2,6 +2,7 @@
 
 package com.shiyin.player.ui
 
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -539,26 +540,53 @@ fun SettingsTab() {
                     Triple(pi.versionName ?: "未知", code, updated)
                 }.getOrNull()
             }
+            // 音源统计默认隐藏:连续点击版本信息 6 次才显示(开发者彩蛋),
+            // 再点 6 次隐藏;状态只在本次打开设置页期间有效,不持久化
+            var showSourceStats by remember { mutableStateOf(false) }
+            var versionClicks by remember { mutableStateOf(0) }
             if (versionInfo != null) {
+                Column(
+                    Modifier.clickable {
+                        versionClicks++
+                        if (versionClicks >= 6) {
+                            versionClicks = 0
+                            showSourceStats = !showSourceStats
+                            Toast.makeText(
+                                versionCtx,
+                                if (showSourceStats) "已显示音源统计" else "已隐藏音源统计",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        } else if (versionClicks >= 3) {
+                            Toast.makeText(
+                                versionCtx,
+                                "再点 ${6 - versionClicks} 次${if (showSourceStats) "隐藏" else "显示"}音源统计",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                ) {
+                    Text(
+                        "版本 v${versionInfo.first}(构建 ${versionInfo.second})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "更新日期 ${versionInfo.third}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            if (showSourceStats) {
+                // 音源统计:各取链接口平均耗时与成功率,自适应排序依据
                 Text(
-                    "版本 v${versionInfo.first}(构建 ${versionInfo.second})",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    "更新日期 ${versionInfo.third}",
+                    MusicSources.statsSummary(),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(8.dp))
             }
-            // 音源统计:各取链接口平均耗时与成功率,自适应排序依据
-            Text(
-                MusicSources.statsSummary(),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(8.dp))
             val uriHandler = LocalUriHandler.current
             Text(
                 "GitHub:github.com/lysdgit/shiyin",
