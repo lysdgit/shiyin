@@ -45,6 +45,10 @@ object PlayerBus {
     val isPlaying = mutableStateOf(false)
     private var connecting = false
 
+    /** 通知栏点击请求打开播放页:计数变化即一次请求,UI 监听后导航 */
+    val openPlayerRequest = mutableStateOf(0)
+    const val EXTRA_OPEN_PLAYER = "open_player"
+
     /** UI 弹层总线(队列抽屉 / 粘贴弹窗 / 加入歌单弹窗) */
     val showQueue = mutableStateOf(false)
     val showPaste = mutableStateOf(false)

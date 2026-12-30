@@ -1,6 +1,7 @@
 package com.shiyin.player
 
 import android.Manifest
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -41,7 +42,22 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) {
             notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+        handleOpenPlayer(intent)
         setContent { ShiyinApp() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOpenPlayer(intent)
+    }
+
+    /** 通知栏点击进来:通知 UI 切到播放页(singleTask,冷启动与后台唤回都走这里) */
+    private fun handleOpenPlayer(intent: Intent?) {
+        if (intent?.getBooleanExtra(PlayerBus.EXTRA_OPEN_PLAYER, false) == true) {
+            PlayerBus.openPlayerRequest.value++
+            intent.removeExtra(PlayerBus.EXTRA_OPEN_PLAYER)
+        }
     }
 
     override fun onDestroy() {

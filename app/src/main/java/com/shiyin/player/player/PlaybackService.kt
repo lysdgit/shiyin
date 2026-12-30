@@ -1,5 +1,7 @@
 package com.shiyin.player.player
 
+import android.app.PendingIntent
+import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -16,6 +18,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.shiyin.player.MainActivity
 import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.jiehui.JiehuiApi
 import kotlinx.coroutines.runBlocking
@@ -120,7 +123,21 @@ class PlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
         player.addListener(errorListener)
-        session = MediaSession.Builder(this, player).build()
+        // 通知栏/锁屏点击回到播放页:不设 sessionActivity 时系统通知只有
+        // 播放控制按钮可点,点通知本体无反应
+        val openPlayerIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(PlayerBus.EXTRA_OPEN_PLAYER, true)
+        }
+        val sessionActivity = PendingIntent.getActivity(
+            this, 0, openPlayerIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        session = MediaSession.Builder(this, player)
+            .setSessionActivity(sessionActivity)
+            .build()
     }
 
     private val errorListener = object : Player.Listener {

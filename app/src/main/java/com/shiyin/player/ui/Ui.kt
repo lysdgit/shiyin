@@ -132,6 +132,16 @@ fun ShiyinApp() {
             }
         }
 
+        // 通知栏点击:切到播放页(已在播放页或无队列时不重复导航)
+        val openPlayerReq = PlayerBus.openPlayerRequest.value
+        LaunchedEffect(openPlayerReq) {
+            if (openPlayerReq > 0 && route != "player" &&
+                AppStore.queue.value.tracks.isNotEmpty()
+            ) {
+                nav.navigate("player") { launchSingleTop = true }
+            }
+        }
+
         // 状态栏/导航栏图标深浅跟随应用主题(切主题即时生效)
         LaunchedEffect(dark) {
             activity?.enableEdgeToEdge(
