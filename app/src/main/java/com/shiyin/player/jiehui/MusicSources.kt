@@ -218,8 +218,8 @@ object MusicSources {
 
     private val infoCache = ConcurrentHashMap<Long, SongInfo>()
 
-    // 同一 songId 并发去重:64 把条带锁,bodian/酷狗/咪咕同时
-    // 要元信息时只发一次 detail,其余等锁后命中缓存(失败则各自重试)
+    // 同一 songId 并发去重:64 把条带锁,bodian 并发探测时
+    // 只发一次 detail,其余等锁后命中缓存(失败则各自重试)
     private val infoLocks = Array(64) { Any() }
 
     private fun songInfo(round: Round, id: Long, scale: Double): SongInfo? {
@@ -238,6 +238,15 @@ object MusicSources {
             infoCache[id] = info
             return info
         }
+    }
+
+    /** 歌名匹配:忽略括号后缀与大小写,防翻唱/伴奏串歌 */
+    private fun nameMatches(candidate: String?, name: String): Boolean {
+        if (candidate.isNullOrBlank()) return false
+        val strip = { s: String ->
+            s.substringBefore('(').substringBefore('（').trim().lowercase()
+        }
+        return strip(candidate) == strip(name)
     }
 
     /**
@@ -322,124 +331,16 @@ object MusicSources {
         return null
     }
 
-    /**
-     * 第 8 个来源在桌面端依赖本机 Node 运行时,安卓上无法运行;
-     * 其实际干活的酷我路径已由上面的兜底覆盖,这里保留占位直接返回空。
-     */
-    private fun srcUnm(): String? = null
-
-    /* -------- 按歌名匹配的补充音源(酷狗/咪咕) --------
-     * 与 ID 直换链的音源并发赛跑、早停,不串行等待,不拖慢取链;
-     * 元信息复用 songInfo 缓存(与 bodian 共用一次 detail 请求)。
-     * 匹配校验:前 5 条里时长相差 5 秒内才采信,避免翻唱/同名串歌;
-     * 无时长可比时只采信第一条且歌名需与原歌名一致(去括号后缀)。
-     */
-
-    private fun nameMatches(candidate: String?, name: String): Boolean {
-        if (candidate.isNullOrBlank()) return false
-        val strip = { s: String ->
-            s.substringBefore('(').substringBefore('（').trim().lowercase()
-        }
-        return strip(candidate) == strip(name)
-    }
-
-    /** 酷狗:搜索匹配后按音质依次试 sq/320/128 hash 的移动端 playInfo(付费歌返回空) */
-    private fun srcKugou(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
-        val info = songInfo(round, id, scale) ?: return null
-        val keyword = URLEncoder.encode("${info.name} ${info.artists}".trim(), "UTF-8")
-        val resp = get(
-            round,
-            "http://mobilecdn.kugou.com/api/v3/search/song?keyword=$keyword&page=1&pagesize=10",
-            (2500 * scale).toLong(), true,
-        ) ?: return null
-        val items = parse(resp.body).o("data").a("info")
-        if (items.isEmpty()) return null
-        // 歌名一致、时长可比时相差 5 秒内才采信,不回退第一条
-        val hit = items.take(10).firstOrNull { item ->
-            if (!nameMatches(item.s("songname"), info.name)) return@firstOrNull false
-            val seconds = item.l("duration") ?: 0L
-            seconds == 0L || info.durationMs == 0L ||
-                kotlin.math.abs(seconds * 1000 - info.durationMs) < 5000
-        } ?: return null
-        val hashes = listOfNotNull(
-            if (lossless) hit.s("sqhash") else null,
-            hit.s("320hash"), hit.s("hash"),
-        ).filter { it.isNotBlank() }.distinct()
-        for (hash in hashes) {
-            if (round.cancelled) return null
-            val play = get(
-                round,
-                "http://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$hash",
-                (2500 * scale).toLong(), true,
-            ) ?: continue
-            validUrl(parse(play.body).s("url"))?.let { return it }
-        }
-        return null
-    }
-
-    /**
-     * 咪咕:搜索匹配后 listen-url 按音质档取链。
-     * 注:该接口在部分网络环境下无 aversionid 时搜索返回空,
-     * 此时本音源直接失败,不影响其他音源赛跑。
-     */
-    private fun srcMigu(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
-        val info = songInfo(round, id, scale) ?: return null
-        val headers = mapOf(
-            "origin" to "https://h5.nf.migu.cn",
-            "referer" to "https://h5.nf.migu.cn/",
-            "ua" to "Android_migu",
-            "version" to "6.8.8",
-            "channel" to "014021I",
-            "subchannel" to "014021I",
-        )
-        val switch = URLEncoder.encode(
-            """{"song":1,"album":0,"singer":0,"tagSong":1,"mvSong":0,"bestShow":1}""", "UTF-8")
-        val text = URLEncoder.encode("${info.name} ${info.artists}".trim(), "UTF-8")
-        val resp = get(
-            round,
-            "https://c.musicapp.migu.cn/v1.0/content/search_all.do?text=$text" +
-                "&pageNo=1&pageSize=20&isCopyright=1&sort=1&searchSwitch=$switch",
-            (3000 * scale).toLong(), true, headers,
-        ) ?: return null
-        val items = parse(resp.body).o("songResultData").a("result")
-            .filter { !it.s("id").isNullOrBlank() }
-        val hit = items.take(10).firstOrNull { item ->
-            if (!nameMatches(item.s("name"), info.name)) return@firstOrNull false
-            val durMs = item.l("durationMs")
-                ?: item.l("duration")?.let { if (it > 10000) it else it * 1000 }
-                ?: 0L
-            durMs == 0L || info.durationMs == 0L ||
-                kotlin.math.abs(durMs - info.durationMs) < 5000
-        } ?: return null
-        val songId = hit.s("id") ?: return null
-        val formats = if (lossless) listOf("SQ", "HQ", "PQ") else listOf("HQ", "PQ")
-        for (format in formats) {
-            if (round.cancelled) return null
-            val play = get(
-                round,
-                "https://app.c.nf.migu.cn/MIGUM2.0/strategy/listen-url/v2.4" +
-                    "?netType=01&resourceType=E&songId=${URLEncoder.encode(songId, "UTF-8")}" +
-                    "&toneFlag=$format",
-                (2500 * scale).toLong(), true,
-                mapOf("channel" to "014000D"),
-            ) ?: continue
-            val data = parse(play.body).o("data")
-            if (data.s("audioFormatType") == format) {
-                validUrl(data.s("url"))?.let { return it }
-            }
-        }
-        return null
-    }
-
     /* ---------------- 并发探测 ---------------- */
 
     /**
      * 分层并发探测,第一个返回地址的立即采用并取消其余请求。
      * 第一层是实测快且稳的接口(oi/msls/qijieya/byfuns ID 直换链
-     * 1-2 秒),立即并发;第二层是慢的或
-     * 命中率低的(ddyr 慢但稳、bodian 多跳最慢、酷狗付费歌必失败、
-     * 咪咕未验证),等第一层全部失败、或跑满 1.8 秒仍无命中才启动,
-     * 与第一层剩余请求继续赛跑——多数歌曲只发第一层 4 组请求,
+     * 1-2 秒;bodian 解锁缓存命中后搜索+取链约 1.2 秒,首次解锁
+     * 慢也只是赛跑中的一个参赛者,早停不受影响),立即并发;
+     * 第二层只剩 ddyr(慢但稳),等第一层全部失败、或跑满
+     * 1.5 秒仍无命中才启动,与第一层剩余请求继续赛跑——
+     * 多数歌曲只发第一层 5 组请求,
      * 不被慢接口拖累流量与耗电,取链时间仍等于最快命中者。
      * 两层都失败时自动第二轮放宽超时全量再探(弱网下收紧的超时
      * 很容易全军覆没,直接失败就会跳歌),仍全灭才返回 null。
@@ -495,13 +396,10 @@ object MusicSources {
             Callable { playable(round, srcMsls(round, songId, scale)) },
             Callable { playable(round, srcQijieya(round, songId, scale)) },
             Callable { playable(round, srcByfuns(round, songId, lossless, scale)) },
+            Callable { playable(round, srcBodian(round, songId, lossless, scale)) },
         )
         val tier2: List<Callable<String?>> = listOf(
             Callable { playable(round, srcDdyr(round, songId, lossless, scale)) },
-            Callable { playable(round, srcBodian(round, songId, lossless, scale)) },
-            Callable { playable(round, srcKugou(round, songId, lossless, scale)) },
-            Callable { playable(round, srcMigu(round, songId, lossless, scale)) },
-            Callable { srcUnm() },
         )
         val pool = Executors.newFixedThreadPool(tier1.size + tier2.size)
         try {
@@ -546,7 +444,7 @@ object MusicSources {
                 completed++
                 val url = runCatching { done.get() }.getOrNull()
                 validUrl(url)?.let { return it }
-                // 第一层全部失败,不等 1.8 秒,立即启动第二层
+                // 第一层全部失败,不等 1.5 秒,立即启动第二层
                 if (!tier2Started && completed >= tier1.size) {
                     tier2.forEach { completion.submit(it) }
                     submitted += tier2.size
