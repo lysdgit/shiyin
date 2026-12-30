@@ -498,7 +498,7 @@ fun SettingsTab() {
             Text("关于", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
             Text(
-                "拾音 Shiyin · B站音频搜索与播放器",
+                "拾音 Shiyin · 音乐播放器",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
