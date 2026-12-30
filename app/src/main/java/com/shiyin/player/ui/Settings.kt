@@ -140,11 +140,6 @@ fun SettingsTab() {
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.weight(1f),
             )
-            Text(
-                "拾音 v" + com.shiyin.player.BuildConfig.VERSION_NAME,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
 
         // 音源(Bilibili / 在线音乐,搜索按所选音源走;歌单/队列/历史共用)
