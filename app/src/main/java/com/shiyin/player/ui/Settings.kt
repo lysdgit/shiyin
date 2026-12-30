@@ -511,6 +511,46 @@ fun SettingsTab() {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(8.dp))
+            // 版本信息:运行时从 PackageManager 读,不写死;构建号即 versionCode
+            // (CI 用 GITHUB_RUN_NUMBER),更新日期取包的 lastUpdateTime
+            val versionCtx = LocalContext.current
+            val versionInfo = remember {
+                runCatching {
+                    val pm = versionCtx.packageManager
+                    val pi = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        pm.getPackageInfo(
+                            versionCtx.packageName,
+                            android.content.pm.PackageManager.PackageInfoFlags.of(0),
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageInfo(versionCtx.packageName, 0)
+                    }
+                    val code = if (android.os.Build.VERSION.SDK_INT >= 28) {
+                        pi.longVersionCode
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pi.versionCode.toLong()
+                    }
+                    val updated = java.text.SimpleDateFormat(
+                        "yyyy-MM-dd HH:mm", java.util.Locale.CHINA,
+                    ).format(java.util.Date(pi.lastUpdateTime))
+                    Triple(pi.versionName ?: "未知", code, updated)
+                }.getOrNull()
+            }
+            if (versionInfo != null) {
+                Text(
+                    "版本 v${versionInfo.first}(构建 ${versionInfo.second})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "更新日期 ${versionInfo.third}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+            }
             val uriHandler = LocalUriHandler.current
             Text(
                 "GitHub:github.com/lysdgit/shiyin",
