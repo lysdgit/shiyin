@@ -53,7 +53,7 @@ object MusicSources {
             BiliApi.http.newBuilder()
                 .followRedirects(follow)
                 .followSslRedirects(follow)
-                .connectTimeout(1500, TimeUnit.MILLISECONDS)
+                .connectTimeout(minOf(3000L, timeoutMs), TimeUnit.MILLISECONDS)
                 .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .build()
         }
@@ -132,24 +132,24 @@ object MusicSources {
 
     /* ---------------- 各接口适配 ---------------- */
 
-    private fun srcByfuns(round: Round, id: Long, lossless: Boolean): String? {
+    private fun srcByfuns(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
         val level = if (lossless) "lossless" else "exhigh"
-        return pickUrl(get(round, "https://api.byfuns.top/1/?id=$id&level=$level", 2000, false))
+        return pickUrl(get(round, "https://api.byfuns.top/1/?id=$id&level=$level", (2000 * scale).toLong(), false))
     }
 
-    private fun srcDdyr(round: Round, id: Long, lossless: Boolean): String? {
+    private fun srcDdyr(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
         val quality = if (lossless) "hires" else "standard"
         return pickUrl(
-            get(round, "https://yy.zddyr.top/lx/api/?source=netease&songmid=$id&quality=$quality", 2000, true)
+            get(round, "https://yy.zddyr.top/lx/api/?source=netease&songmid=$id&quality=$quality", (2000 * scale).toLong(), true)
         )
     }
 
-    private fun srcGdmusic(round: Round, id: Long, br: Int): String? =
+    private fun srcGdmusic(round: Round, id: Long, br: Int, scale: Double): String? =
         pickUrl(
             get(
                 round,
                 "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=$id&br=$br",
-                2500, true,
+                (2500 * scale).toLong(), true,
             )
         )
 
@@ -160,14 +160,14 @@ object MusicSources {
         return pickUrl(get(round, url, timeoutMs, true))
     }
 
-    private fun srcMsls(round: Round, id: Long): String? =
-        twoStage(round, "https://api.msls1441.com/?type=url&id=$id", 2500)
+    private fun srcMsls(round: Round, id: Long, scale: Double): String? =
+        twoStage(round, "https://api.msls1441.com/?type=url&id=$id", (2500 * scale).toLong())
 
-    private fun srcOi(round: Round, id: Long): String? =
-        pickUrl(get(round, "https://oiapi.net/api/Music_163?id=$id", 1500, true))
+    private fun srcOi(round: Round, id: Long, scale: Double): String? =
+        pickUrl(get(round, "https://oiapi.net/api/Music_163?id=$id", (1500 * scale).toLong(), true))
 
-    private fun srcQijieya(round: Round, id: Long): String? =
-        twoStage(round, "https://api.qijieya.cn/meting/?type=url&id=$id", 1500)
+    private fun srcQijieya(round: Round, id: Long, scale: Double): String? =
+        twoStage(round, "https://api.qijieya.cn/meting/?type=url&id=$id", (1500 * scale).toLong())
 
     /* ---------------- 酷我兜底(下架歌曲也能拿到) ---------------- */
 
@@ -187,9 +187,9 @@ object MusicSources {
 
     private val infoCache = ConcurrentHashMap<Long, SongInfo>()
 
-    private fun songInfo(round: Round, id: Long): SongInfo? {
+    private fun songInfo(round: Round, id: Long, scale: Double): SongInfo? {
         infoCache[id]?.let { return it }
-        val resp = get(round, "https://music.163.com/api/song/detail/?ids=[$id]", 3000, true,
+        val resp = get(round, "https://music.163.com/api/song/detail/?ids=[$id]", (3000 * scale).toLong(), true,
             mapOf("Referer" to "https://music.163.com/")) ?: return null
         val song = parse(resp.body).a("songs").firstOrNull() ?: return null
         val name = song.s("name")?.takeIf { it.isNotBlank() } ?: return null
@@ -203,11 +203,11 @@ object MusicSources {
     }
 
     /** 酷我搜索挑一条:前 5 条里时长相差 5 秒内的第一条,否则第一条(避开伴奏/翻唱版) */
-    private fun kuwoPick(round: Round, keyword: String, durationMs: Long): JsonElement? {
+    private fun kuwoPick(round: Round, keyword: String, durationMs: Long, scale: Double): JsonElement? {
         val url = "http://search.kuwo.cn/r.s?&correct=1&vipver=1&stype=comprehensive" +
             "&encoding=utf8&rformat=json&mobi=1&show_copyright_off=1&searchapi=6&all=" +
             URLEncoder.encode(keyword, "UTF-8")
-        val resp = get(round, url, 3000, false) ?: return null
+        val resp = get(round, url, (3000 * scale).toLong(), false) ?: return null
         val content = (parse(resp.body).o("content") as? JsonArray)?.toList().orEmpty()
         val items = content.getOrNull(1).o("musicpage").a("abslist")
         if (items.isEmpty()) return null
@@ -235,7 +235,7 @@ object MusicSources {
         return "$withTs&sign=$sign"
     }
 
-    private fun bodianUnlock(round: Round) {
+    private fun bodianUnlock(round: Round, scale: Double) {
         val headers = bodianHeaders() + mapOf(
             "qimei36" to "1e9970cbcdc20a031dee9f37100017e1840e",
             "content-type" to "application/json; charset=utf-8",
@@ -245,22 +245,22 @@ object MusicSources {
             "http://bd-api.kuwo.cn/api/service/advert/watch?uid=-1&token=" +
                 "&timestamp=1724306124436&sign=15a676d66285117ad714e8c8371691da",
             """{"type":5,"subType":5,"musicId":0,"adToken":""}""",
-            3000, headers,
+            (3000 * scale).toLong(), headers,
         )
     }
 
-    private fun srcBodian(round: Round, id: Long, lossless: Boolean): String? {
-        val info = songInfo(round, id) ?: return null
-        val hit = kuwoPick(round, "${info.name} ${info.artists}".trim(), info.durationMs) ?: return null
+    private fun srcBodian(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
+        val info = songInfo(round, id, scale) ?: return null
+        val hit = kuwoPick(round, "${info.name} ${info.artists}".trim(), info.durationMs, scale) ?: return null
         val rid = hit.s("MUSICRID")?.substringAfterLast('_')?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
             ?: return null
         val br = if (lossless) "2000kflac" else "320kmp3"
         val headers = bodianHeaders() + ("X-Forwarded-For" to "1.0.1.114")
         // 解锁状态会过期,拿不到就重新解锁再试一次
         repeat(2) {
-            bodianUnlock(round)
+            bodianUnlock(round, scale)
             val playUrl = bodianSign("http://bd-api.kuwo.cn/api/play/music/v2/audioUrl?&br=$br&musicId=$rid")
-            val resp = get(round, playUrl, 4000, true, headers)
+            val resp = get(round, playUrl, (4000 * scale).toLong(), true, headers)
             val url = parse(resp?.body.orEmpty()).o("data").s("audioUrl")
             if (!url.isNullOrBlank() && url.startsWith("http")) return url
         }
@@ -276,9 +276,10 @@ object MusicSources {
     /* ---------------- 并发探测 ---------------- */
 
     /**
-     * 并发询问全部接口,第一个返回地址的立即采用并取消其余请求;
-     * 全部失败或超过总预算(5 秒)返回 null。
-     * quality: low / standard / high / lossless。
+     * 并发询问全部接口,第一个返回地址的立即采用并取消其余请求。
+     * 第一轮用收紧的超时快速探测;全灭时自动第二轮放宽超时(弱网下
+     * 1.5-2.5 秒很容易全军覆没,直接失败就会跳歌),第二轮仍全灭
+     * 才返回 null。quality: low / standard / high / lossless。
      */
     fun resolve(songId: Long, quality: String): String? {
         if (songId <= 0) return null
@@ -289,22 +290,27 @@ object MusicSources {
             "lossless" -> 999
             else -> 320
         }
+        return probe(songId, lossless, br, scale = 1.0, budgetMs = 5000)
+            ?: probe(songId, lossless, br, scale = 2.2, budgetMs = 8000)
+    }
+
+    private fun probe(songId: Long, lossless: Boolean, br: Int, scale: Double, budgetMs: Long): String? {
         val round = Round()
         val tasks: List<Callable<String?>> = listOf(
-            Callable { srcQijieya(round, songId) },
-            Callable { srcOi(round, songId) },
-            Callable { srcDdyr(round, songId, lossless) },
-            Callable { srcByfuns(round, songId, lossless) },
-            Callable { srcGdmusic(round, songId, br) },
-            Callable { srcMsls(round, songId) },
-            Callable { srcBodian(round, songId, lossless) },
+            Callable { srcQijieya(round, songId, scale) },
+            Callable { srcOi(round, songId, scale) },
+            Callable { srcDdyr(round, songId, lossless, scale) },
+            Callable { srcByfuns(round, songId, lossless, scale) },
+            Callable { srcGdmusic(round, songId, br, scale) },
+            Callable { srcMsls(round, songId, scale) },
+            Callable { srcBodian(round, songId, lossless, scale) },
             Callable { srcUnm() },
         )
         val pool = Executors.newFixedThreadPool(tasks.size)
         try {
             val completion = ExecutorCompletionService<String?>(pool)
             tasks.forEach { completion.submit(it) }
-            val deadline = System.currentTimeMillis() + 5000
+            val deadline = System.currentTimeMillis() + budgetMs
             repeat(tasks.size) {
                 val wait = deadline - System.currentTimeMillis()
                 if (wait <= 0) return null

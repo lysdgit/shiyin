@@ -36,6 +36,10 @@ class PlaybackService : MediaSessionService() {
     private val staleKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private var resolveRetries = 0
     private var failStreak = 0
+    private var lastErrorMediaId: String? = null
+    private var lastErrorPositionMs = 0L
+    /** 本服务自己发起的重试/跳歌 seek 时间窗,避免被误判为手动切歌清计数 */
+    private var internalSeekUntil = 0L
 
     private fun staleKeyOf(uri: Uri): String? {
         val source = uri.getQueryParameter("source") ?: "bilibili"
@@ -62,13 +66,7 @@ class PlaybackService : MediaSessionService() {
                 if (resolved.isBlank()) throw java.io.IOException("这首歌暂时无法播放")
                 return dataSpec.buildUpon()
                     .setUri(Uri.parse(resolved))
-                    .setHttpRequestHeaders(
-                        mapOf(
-                            "User-Agent" to BiliApi.UA,
-                            "Referer" to "https://music.163.com/",
-                            "Accept" to "*/*",
-                        )
-                    )
+                    .setHttpRequestHeaders(JiehuiApi.playbackHeaders(resolved))
                     .build()
             }
             val rawBvid = uri.getQueryParameter("bvid")?.trim() ?: ""
@@ -121,30 +119,50 @@ class PlaybackService : MediaSessionService() {
     }
 
     private val errorListener = object : Player.Listener {
-        override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState == Player.STATE_READY) {
+        override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+            // 手动切歌视为新一轮:清失败计数。自动跳歌(AUTO)绝不能清,
+            // 否则 failStreak 永远累不到 3,坏歌会静默连跳不停
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK &&
+                System.currentTimeMillis() > internalSeekUntil) {
                 failStreak = 0
+                resolveRetries = 0
+                lastErrorMediaId = null
+            } else if (mediaItem?.mediaId != lastErrorMediaId) {
                 resolveRetries = 0
             }
         }
 
-        override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
-            resolveRetries = 0
-            failStreak = 0
-        }
-
         override fun onPlayerError(error: PlaybackException) {
             val uri = player.currentMediaItem?.localConfiguration?.uri
-            val canRetry = uri?.scheme == "shiyin" &&
-                (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT)
+            val mediaId = player.currentMediaItem?.mediaId
+            val pos = player.currentPosition
+            // 已正常播了较长一段才出错(中途断网/直链过期):按新故障算,
+            // 恢复重试次数与连败计数,不因之前的失败直接跳歌
+            if (mediaId != lastErrorMediaId || pos - lastErrorPositionMs > 20_000) {
+                resolveRetries = 0
+                if (pos > 20_000) failStreak = 0
+            }
+            lastErrorMediaId = mediaId
+            lastErrorPositionMs = pos
+            // 取链全失败时 resolver 抛 IOException,ExoPlayer 归为
+            // IO_UNSPECIFIED;中途读失败/位置越界(截断/不支持 Range)/
+            // 解析到错误内容也先 force 重新取链重试,重试完才跳歌
+            val canRetry = uri?.scheme == "shiyin" && error.errorCode in intArrayOf(
+                PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+                PlaybackException.ERROR_CODE_TIMEOUT,
+                PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+            )
             if (canRetry && resolveRetries < 2) {
-                // 直链过期或瞬时网络错误:保留进度重新解析重试
+                // 直链过期/403/瞬时网络错误:失效缓存、保留进度重新取链
                 resolveRetries++
                 staleKeyOf(uri)?.let { staleKeys.add(it) }
                 val idx = player.currentMediaItemIndex
-                val pos = player.currentPosition
+                internalSeekUntil = System.currentTimeMillis() + 2000
                 player.seekTo(idx, pos)
                 player.prepare()
                 player.play()
@@ -152,19 +170,24 @@ class PlaybackService : MediaSessionService() {
             }
             failStreak++
             resolveRetries = 0
+            val title = player.currentMediaItem?.mediaMetadata?.title
             if (failStreak >= 3) {
                 failStreak = 0
                 player.pause()
                 Toast.makeText(this@PlaybackService, "连续播放失败,已暂停", Toast.LENGTH_SHORT).show()
+            } else if (player.hasNextMediaItem()) {
+                Toast.makeText(
+                    this@PlaybackService,
+                    if (title.isNullOrBlank()) "播放失败,跳到下一首" else "《$title》播放失败,跳到下一首",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                internalSeekUntil = System.currentTimeMillis() + 2000
+                player.seekToNextMediaItem()
+                player.prepare()
+                player.play()
             } else {
-                // 单曲失败自动跳下一首
-                if (player.hasNextMediaItem()) {
-                    player.seekToNextMediaItem()
-                    player.prepare()
-                    player.play()
-                } else {
-                    player.pause()
-                }
+                player.pause()
+                Toast.makeText(this@PlaybackService, "播放失败", Toast.LENGTH_SHORT).show()
             }
         }
     }

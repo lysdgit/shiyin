@@ -109,11 +109,12 @@ object Downloader {
 
     /** 解析下载地址并探大小;解析失败抛 IOException(带具体原因) */
     suspend fun prepare(track: Track, quality: String): DownloadInfo = withContext(Dispatchers.IO) {
-        var (url, headers, fallbackExt) = if (track.isJiehui) {
+        var (url, headers0, fallbackExt) = if (track.isJiehui) {
             val songId = track.songId ?: throw IOException("这首歌没有歌曲 id,无法下载")
+            val resolved = JiehuiApi.resolveStreamUrl(songId, quality)
             Triple(
-                JiehuiApi.resolveStreamUrl(songId, quality),
-                mapOf("User-Agent" to BiliApi.UA, "Referer" to "https://music.163.com/", "Accept" to "*/*"),
+                resolved,
+                JiehuiApi.playbackHeaders(resolved),
                 if (quality == "lossless") "flac" else "mp3",
             )
         } else {
@@ -134,12 +135,14 @@ object Downloader {
             )
         }
         if (url.isBlank()) throw IOException("这首歌暂时无法下载")
+        var headers = headers0
         var (size, mime) = probe(url, headers)
         if (track.isJiehui && size == null && mime == null) {
             // 缓存的已解析地址可能已过期:失效后重新解析再探一次
             val songId = track.songId
             if (songId != null) {
                 url = JiehuiApi.resolveStreamUrl(songId, quality, force = true)
+                headers = JiehuiApi.playbackHeaders(url)
                 val retryProbe = probe(url, headers)
                 size = retryProbe.first
                 mime = retryProbe.second

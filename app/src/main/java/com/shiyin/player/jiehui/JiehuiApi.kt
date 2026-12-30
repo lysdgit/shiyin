@@ -706,7 +706,11 @@ object JiehuiApi {
         resolvedUrlCache.remove("$songId|${brOf(quality)}")
     }
 
-    /** 官方明文取链兜底:部分歌曲只返回试听片段,所以只在本地多源全灭时用 */
+    /**
+     * 官方明文取链兜底:只在本地多源两轮全灭时用。带 freeTrialInfo 的
+     * 是试听片段(播几十秒就结束、自动跳下一首),直接拒绝,不拿它顶替
+     * 整首;回退地址也不进地址缓存(见 resolveStreamUrl)。
+     */
     private fun officialUrl(songId: Long, quality: String): String? {
         val br = when (quality) {
             "low" -> 128000
@@ -724,11 +728,26 @@ object JiehuiApi {
             BiliApi.http.newCall(req).execute().use { resp ->
                 val root = json.parseToJsonElement(resp.body?.string().orEmpty())
                 val first = root.a("data")?.items()?.firstOrNull()
-                if (first?.l("code") == 200L) first.s("url")?.takeIf { it.startsWith("http") } else null
+                if (first?.l("code") == 200L && first.o("freeTrialInfo") !is JsonObject) {
+                    first.s("url")?.takeIf { it.startsWith("http") }
+                } else null
             }
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * 直链播放请求头:Referer 只给官方 CDN(music.126.net/music.163.com),
+     * 第三方音源的 CDN 带上 163 的 Referer 反而可能被防盗链拦(403)。
+     */
+    fun playbackHeaders(url: String): Map<String, String> {
+        val host = runCatching { java.net.URI(url).host.orEmpty() }.getOrDefault("")
+        val base = mutableMapOf("User-Agent" to BiliApi.UA, "Accept" to "*/*")
+        if (host.endsWith("music.126.net") || host.endsWith("music.163.com")) {
+            base["Referer"] = "https://music.163.com/"
+        }
+        return base
     }
 
     /**
@@ -749,8 +768,14 @@ object JiehuiApi {
                 resolvedUrlCache.remove(key, hit)
             }
         }
-        val resolved = MusicSources.resolve(songId, quality) ?: officialUrl(songId, quality)
-            ?: return ""
+        val fromSources = MusicSources.resolve(songId, quality)
+        if (fromSources == null) {
+            // 官方回退地址不可靠(可能无权限/带时效),不进 2 小时长缓存:
+            // 预取拿到坏地址缓存住,轮到播放会直接失败跳歌;不缓存则
+            // 播放时重新探测多源,还有机会拿到正常地址
+            return officialUrl(songId, quality) ?: ""
+        }
+        val resolved = fromSources
         if (resolvedUrlCache.size > 256) {
             val now = System.currentTimeMillis()
             resolvedUrlCache.entries.removeIf { it.value.expiresAt <= now }
