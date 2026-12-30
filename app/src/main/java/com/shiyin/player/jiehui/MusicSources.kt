@@ -1,0 +1,317 @@
+package com.shiyin.player.jiehui
+
+import com.shiyin.player.bili.BiliApi
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.random.Random
+
+/**
+ * 在线音乐本地取链:按歌曲 id 并发询问多个公开音乐接口,第一个返回
+ * 可播放地址的即采用,其余请求立即取消。逻辑移植自桌面端实现,
+ * 全部在本机完成,不经过自有服务器。
+ *
+ * 阻塞调用:只在播放器 DataSource 线程或 IO 线程使用。
+ */
+object MusicSources {
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private data class Resp(val location: String?, val body: String)
+
+    /** 一轮探测内在途的请求,命中后统一取消 */
+    private class Round {
+        val calls: MutableSet<Call> = Collections.newSetFromMap(ConcurrentHashMap())
+        @Volatile var cancelled = false
+        fun cancelAll() {
+            cancelled = true
+            calls.forEach { runCatching { it.cancel() } }
+        }
+    }
+
+    private fun client(timeoutMs: Long, follow: Boolean): OkHttpClient =
+        BiliApi.http.newBuilder()
+            .followRedirects(follow)
+            .followSslRedirects(follow)
+            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+
+    private fun get(
+        round: Round,
+        url: String,
+        timeoutMs: Long,
+        follow: Boolean,
+        headers: Map<String, String> = emptyMap(),
+    ): Resp? {
+        if (round.cancelled) return null
+        val req = Request.Builder().url(url)
+            .header("User-Agent", BiliApi.UA)
+            .apply { headers.forEach { (k, v) -> header(k, v) } }
+            .build()
+        val call = client(timeoutMs, follow).newCall(req)
+        round.calls.add(call)
+        return try {
+            call.execute().use { resp ->
+                Resp(resp.header("Location"), resp.body?.string().orEmpty())
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            round.calls.remove(call)
+        }
+    }
+
+    private fun post(
+        round: Round,
+        url: String,
+        body: String,
+        timeoutMs: Long,
+        headers: Map<String, String>,
+    ) {
+        if (round.cancelled) return
+        val req = Request.Builder().url(url)
+            .header("User-Agent", BiliApi.UA)
+            .apply { headers.forEach { (k, v) -> header(k, v) } }
+            .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        val call = client(timeoutMs, true).newCall(req)
+        round.calls.add(call)
+        try {
+            call.execute().use { it.body?.string() }
+        } catch (_: Exception) {
+            // 解锁失败不阻断取链,播放接口会再判断
+        } finally {
+            round.calls.remove(call)
+        }
+    }
+
+    /* ---------------- JSON 取值 ---------------- */
+
+    private fun parse(text: String): JsonElement? =
+        runCatching { json.parseToJsonElement(text) }.getOrNull()
+
+    private fun JsonElement?.o(key: String): JsonElement? = (this as? JsonObject)?.get(key)
+    private fun JsonElement?.a(key: String): List<JsonElement> =
+        ((this as? JsonObject)?.get(key) as? JsonArray)?.toList().orEmpty()
+    private fun JsonElement?.s(key: String): String? =
+        ((this as? JsonObject)?.get(key) as? JsonPrimitive)?.content
+    private fun JsonElement?.l(key: String): Long? =
+        ((this as? JsonObject)?.get(key) as? JsonPrimitive)?.content?.toDoubleOrNull()?.toLong()
+
+    /** 从响应里取音频地址:优先重定向 Location,其次 JSON 的 url / data[0].url,最后裸文本 */
+    private fun pickUrl(resp: Resp?): String? {
+        resp ?: return null
+        resp.location?.takeIf { it.startsWith("http") }?.let { return it }
+        val root = parse(resp.body)
+        root.s("url")?.takeIf { it.startsWith("http") }?.let { return it }
+        root.a("data").firstOrNull().s("url")?.takeIf { it.startsWith("http") }?.let { return it }
+        return resp.body.trim().takeIf { it.startsWith("http") }
+    }
+
+    /* ---------------- 各接口适配 ---------------- */
+
+    private fun srcByfuns(round: Round, id: Long, lossless: Boolean): String? {
+        val level = if (lossless) "lossless" else "exhigh"
+        return pickUrl(get(round, "https://api.byfuns.top/1/?id=$id&level=$level", 2500, false))
+    }
+
+    private fun srcDdyr(round: Round, id: Long, lossless: Boolean): String? {
+        val quality = if (lossless) "hires" else "standard"
+        return pickUrl(
+            get(round, "https://yy.zddyr.top/lx/api/?source=netease&songmid=$id&quality=$quality", 2500, true)
+        )
+    }
+
+    private fun srcGdmusic(round: Round, id: Long, br: Int): String? =
+        pickUrl(
+            get(
+                round,
+                "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=$id&br=$br",
+                3500, true,
+            )
+        )
+
+    /** 先不跟随重定向取 Location;请求成功但没拿到地址时跟随重定向再试一次 */
+    private fun twoStage(round: Round, url: String, timeoutMs: Long): String? {
+        val first = get(round, url, timeoutMs, false) ?: return null
+        pickUrl(first)?.let { return it }
+        return pickUrl(get(round, url, timeoutMs, true))
+    }
+
+    private fun srcMsls(round: Round, id: Long): String? =
+        twoStage(round, "https://api.msls1441.com/?type=url&id=$id", 3000)
+
+    private fun srcOi(round: Round, id: Long): String? =
+        pickUrl(get(round, "https://oiapi.net/api/Music_163?id=$id", 2000, true))
+
+    private fun srcQijieya(round: Round, id: Long): String? =
+        twoStage(round, "https://api.qijieya.cn/meting/?type=url&id=$id", 2000)
+
+    /* ---------------- 酷我兜底(下架歌曲也能拿到) ---------------- */
+
+    private val deviceId: String = Random.nextLong(0, 100_000_000_001L).toString()
+
+    private fun bodianHeaders(): Map<String, String> = mapOf(
+        "user-agent" to "Dart/2.19 (dart:io)",
+        "plat" to "ar",
+        "channel" to "aliopen",
+        "devid" to deviceId,
+        "ver" to "3.9.0",
+        "host" to "bd-api.kuwo.cn",
+        "accept" to "application/json, text/plain, */*",
+    )
+
+    private data class SongInfo(val name: String, val artists: String, val durationMs: Long)
+
+    private val infoCache = ConcurrentHashMap<Long, SongInfo>()
+
+    private fun songInfo(round: Round, id: Long): SongInfo? {
+        infoCache[id]?.let { return it }
+        val resp = get(round, "https://music.163.com/api/song/detail/?ids=[$id]", 3000, true,
+            mapOf("Referer" to "https://music.163.com/")) ?: return null
+        val song = parse(resp.body).a("songs").firstOrNull() ?: return null
+        val name = song.s("name")?.takeIf { it.isNotBlank() } ?: return null
+        val artistList = song.a("artists").ifEmpty { song.a("ar") }
+        val artists = artistList.mapNotNull { it.s("name") }.joinToString(" ")
+        val duration = song.l("duration") ?: song.l("dt") ?: 0L
+        val info = SongInfo(name, artists, duration)
+        if (infoCache.size > 512) infoCache.clear()
+        infoCache[id] = info
+        return info
+    }
+
+    /** 酷我搜索挑一条:前 5 条里时长相差 5 秒内的第一条,否则第一条(避开伴奏/翻唱版) */
+    private fun kuwoPick(round: Round, keyword: String, durationMs: Long): JsonElement? {
+        val url = "http://search.kuwo.cn/r.s?&correct=1&vipver=1&stype=comprehensive" +
+            "&encoding=utf8&rformat=json&mobi=1&show_copyright_off=1&searchapi=6&all=" +
+            URLEncoder.encode(keyword, "UTF-8")
+        val resp = get(round, url, 3000, false) ?: return null
+        val content = (parse(resp.body).o("content") as? JsonArray)?.toList().orEmpty()
+        val items = content.getOrNull(1).o("musicpage").a("abslist")
+        if (items.isEmpty()) return null
+        for (item in items.take(5)) {
+            val seconds = item.l("DURATION") ?: 0L
+            if (seconds != 0L && durationMs != 0L &&
+                kotlin.math.abs(seconds * 1000 - durationMs) < 5000
+            ) return item
+        }
+        return items.first()
+    }
+
+    /** 接口签名:query 去掉非字母数字后排序,拼固定盐与路径后取 md5 */
+    private fun bodianSign(url: String): String {
+        val path = url.substringBefore('?').let {
+            val schemeEnd = it.indexOf("://")
+            if (schemeEnd < 0) it else it.substring(it.indexOf('/', schemeEnd + 3).takeIf { i -> i >= 0 } ?: it.length)
+        }
+        val withTs = "$url&timestamp=${System.currentTimeMillis()}"
+        val query = withTs.substringAfter('?', "")
+        val filtered = query.filter { it.isLetterOrDigit() }.toCharArray().sorted().joinToString("")
+        val digest = MessageDigest.getInstance("MD5")
+            .digest(("kuwotest" + filtered + path).toByteArray(Charsets.UTF_8))
+        val sign = digest.joinToString("") { "%02x".format(it) }
+        return "$withTs&sign=$sign"
+    }
+
+    private fun bodianUnlock(round: Round) {
+        val headers = bodianHeaders() + mapOf(
+            "qimei36" to "1e9970cbcdc20a031dee9f37100017e1840e",
+            "content-type" to "application/json; charset=utf-8",
+        )
+        post(
+            round,
+            "http://bd-api.kuwo.cn/api/service/advert/watch?uid=-1&token=" +
+                "&timestamp=1724306124436&sign=15a676d66285117ad714e8c8371691da",
+            """{"type":5,"subType":5,"musicId":0,"adToken":""}""",
+            3000, headers,
+        )
+    }
+
+    private fun srcBodian(round: Round, id: Long, lossless: Boolean): String? {
+        val info = songInfo(round, id) ?: return null
+        val hit = kuwoPick(round, "${info.name} ${info.artists}".trim(), info.durationMs) ?: return null
+        val rid = hit.s("MUSICRID")?.substringAfterLast('_')?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+            ?: return null
+        val br = if (lossless) "2000kflac" else "320kmp3"
+        val headers = bodianHeaders() + ("X-Forwarded-For" to "1.0.1.114")
+        // 解锁状态会过期,拿不到就重新解锁再试一次
+        repeat(2) {
+            bodianUnlock(round)
+            val playUrl = bodianSign("http://bd-api.kuwo.cn/api/play/music/v2/audioUrl?&br=$br&musicId=$rid")
+            val resp = get(round, playUrl, 4000, true, headers)
+            val url = parse(resp?.body.orEmpty()).o("data").s("audioUrl")
+            if (!url.isNullOrBlank() && url.startsWith("http")) return url
+        }
+        return null
+    }
+
+    /**
+     * 第 8 个来源在桌面端依赖本机 Node 运行时,安卓上无法运行;
+     * 其实际干活的酷我路径已由上面的兜底覆盖,这里保留占位直接返回空。
+     */
+    private fun srcUnm(): String? = null
+
+    /* ---------------- 并发探测 ---------------- */
+
+    /**
+     * 并发询问全部接口,第一个返回地址的立即采用并取消其余请求;
+     * 全部失败或超过总预算(5 秒)返回 null。
+     * quality: low / standard / high / lossless。
+     */
+    fun resolve(songId: Long, quality: String): String? {
+        if (songId <= 0) return null
+        val lossless = quality == "lossless"
+        val br = when (quality) {
+            "low" -> 128
+            "standard" -> 192
+            "lossless" -> 999
+            else -> 320
+        }
+        val round = Round()
+        val tasks: List<Callable<String?>> = listOf(
+            Callable { srcQijieya(round, songId) },
+            Callable { srcOi(round, songId) },
+            Callable { srcDdyr(round, songId, lossless) },
+            Callable { srcByfuns(round, songId, lossless) },
+            Callable { srcGdmusic(round, songId, br) },
+            Callable { srcMsls(round, songId) },
+            Callable { srcBodian(round, songId, lossless) },
+            Callable { srcUnm() },
+        )
+        val pool = Executors.newFixedThreadPool(tasks.size)
+        try {
+            val completion = ExecutorCompletionService<String?>(pool)
+            tasks.forEach { completion.submit(it) }
+            val deadline = System.currentTimeMillis() + 5000
+            repeat(tasks.size) {
+                val wait = deadline - System.currentTimeMillis()
+                if (wait <= 0) return null
+                val done = completion.poll(wait, TimeUnit.MILLISECONDS) ?: return null
+                val url = runCatching { done.get() }.getOrNull()
+                if (!url.isNullOrBlank()) return url
+            }
+            return null
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return null
+        } finally {
+            round.cancelAll()
+            pool.shutdownNow()
+        }
+    }
+}

@@ -178,7 +178,7 @@ fun FullPlayer(nav: NavHostController) {
     var downloadPreparing by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableStateOf<Pair<Long, Long?>?>(null) }
     // 歌词/字幕统一状态(LyricsStore):与全屏歌词页共用同一份,
-    // 解灰走解灰站歌词、B站走 CC 字幕,切歌不残留、不串台
+    // 在线走在线音乐歌词、B站走 CC 字幕,切歌不残留、不串台
     // 队列条目必须与控制器实际播放的 mediaId 一致才显示字幕:
     // 播放全部/切分P等操作中队列先更新、时间线晚一拍时,按队列曲目
     // 显示字幕会与正在播的音频串台,此时宁可先无字幕
@@ -677,7 +677,7 @@ fun FullLyrics(nav: NavHostController) {
     }
 
     // 初次定位:歌词一就绪就无动画跳到当前行(上部约 1/3 处),不被
-    // 手动暂停状态挡住;之后交给自动跟随。解灰/B站共用同一逻辑
+    // 手动暂停状态挡住;之后交给自动跟随。在线/B站共用同一逻辑
     val locateKey = "$lyricsKey|$selectedTrackId"
     LaunchedEffect(locateKey, lyrics.isEmpty()) {
         if (lyrics.isEmpty() || initialLocatedKey == locateKey) return@LaunchedEffect
@@ -800,7 +800,7 @@ fun FullLyrics(nav: NavHostController) {
                     )
                 }
                 // 右上角语言选择:多于一条轨道才显示(B站各语言字幕 /
-                // 解灰原文·翻译·罗马音);切换写共享 LyricsStore,
+                // 在线原文·翻译·罗马音);切换写共享 LyricsStore,
                 // 播放页封面下预览行立即同步同一语言
                 if (lyricTracks.size > 1) {
                     Box {

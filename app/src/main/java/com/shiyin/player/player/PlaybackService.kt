@@ -55,15 +55,17 @@ class PlaybackService : MediaSessionService() {
             val q = uri.getQueryParameter("q") ?: "high"
             val stale = staleKeyOf(uri)?.let { staleKeys.remove(it) } ?: false
             if (uri.getQueryParameter("source") == "jiehui") {
-                // 解灰:已解析地址缓存(songId+音质,2 小时),循环播放不重复请求
-                // meting 取链;stale(播放失败重试)时失效缓存并 retry=1 重新解析。
-                // 无可用音源时回退 meting 地址,服务端回 404 走现有失败重试/跳曲逻辑
+                // 在线音乐:本地取链,已解析地址缓存(songId+音质,2 小时),
+                // 循环播放不重复请求;stale(播放失败重试)时失效缓存重新解析
                 val songId = uri.getQueryParameter("songId")?.toLongOrNull() ?: 0L
+                val resolved = JiehuiApi.resolveStreamUrl(songId, q, force = stale)
+                if (resolved.isBlank()) throw java.io.IOException("这首歌暂时无法播放")
                 return dataSpec.buildUpon()
-                    .setUri(Uri.parse(JiehuiApi.resolveStreamUrl(songId, q, force = stale)))
+                    .setUri(Uri.parse(resolved))
                     .setHttpRequestHeaders(
                         mapOf(
                             "User-Agent" to BiliApi.UA,
+                            "Referer" to "https://music.163.com/",
                             "Accept" to "*/*",
                         )
                     )

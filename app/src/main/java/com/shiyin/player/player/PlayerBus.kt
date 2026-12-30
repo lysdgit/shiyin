@@ -159,7 +159,7 @@ object PlayerBus {
     }
 
     /**
-     * 播放到解灰曲目时核对封面是否正确(detail 为准),错图/兜底图回写队列与歌单。
+     * 播放到在线曲目时核对封面是否正确(detail 为准),错图/兜底图回写队列与歌单。
      * 切歌取消上一首的校验;晚返回时按曲目 key 重新定位,绝不写到下一首。
      */
     private fun verifyCurrentCover(item: MediaItem) {
@@ -308,7 +308,7 @@ object PlayerBus {
 
     fun mediaItemFor(track: Track): MediaItem {
         val q = AppStore.settings.value.quality
-        // 占位 URI 带来源:PlaybackService 按 source 分流解析(B站 playurl / 解灰 meting)
+        // 占位 URI 带来源:PlaybackService 按 source 分流解析(B站 playurl / 在线音乐本地取链)
         val uri = Uri.parse("shiyin://track").buildUpon()
             .appendQueryParameter("source", track.source)
             .appendQueryParameter("songId", (track.songId ?: 0L).toString())

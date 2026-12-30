@@ -18,7 +18,7 @@ data class HistoryEntry(
     val title: String,
     val author: String = "",
     val source: String = "bilibili", // bilibili / jiehui(旧记录默认 B站)
-    val songId: Long? = null, // 解灰歌曲 id,一键重播用
+    val songId: Long? = null, // 在线歌曲 id,一键重播用
     val bvid: String? = null,
     val aid: Long? = null,
     val p: Int = 1,

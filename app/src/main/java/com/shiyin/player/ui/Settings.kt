@@ -145,7 +145,7 @@ fun SettingsTab() {
             )
         }
 
-        // 音源(Bilibili / 解灰网站,搜索按所选音源走;歌单/队列/历史共用)
+        // 音源(Bilibili / 在线音乐,搜索按所选音源走;歌单/队列/历史共用)
         Column(
             Modifier
                 .fillMaxWidth()
@@ -161,7 +161,7 @@ fun SettingsTab() {
                     AppStore.saveSettings()
                 }
                 Spacer(Modifier.width(12.dp))
-                ChoiceOption("解灰网站", s.source == "jiehui", Modifier.weight(1f)) {
+                ChoiceOption("在线音乐", s.source == "jiehui", Modifier.weight(1f)) {
                     AppStore.settings.value = AppStore.settings.value.copy(source = "jiehui")
                     AppStore.saveSettings()
                 }
@@ -234,7 +234,7 @@ fun SettingsTab() {
 
         Spacer(Modifier.height(16.dp))
 
-        // 音质(与播放页音质共用同一设置;解灰按 128K/192K/320K/无损取链,B站无损取最高码率)
+        // 音质(与播放页音质共用同一设置;在线按 128K/192K/320K/无损取链,B站无损取最高码率)
         Column(
             Modifier
                 .fillMaxWidth()

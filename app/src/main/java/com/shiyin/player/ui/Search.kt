@@ -79,8 +79,8 @@ object SearchState {
     var type by mutableStateOf("video") // video / user
     var videos = mutableStateListOf<Track>()
     var users = mutableStateListOf<BiliUser>()
-    var albums = mutableStateListOf<JiehuiAlbum>() // 解灰专辑搜索结果
-    var artists = mutableStateListOf<JiehuiArtist>() // 解灰歌手搜索结果
+    var albums = mutableStateListOf<JiehuiAlbum>() // 在线专辑搜索结果
+    var artists = mutableStateListOf<JiehuiArtist>() // 在线歌手搜索结果
     var numResults by mutableStateOf(0)
     var page by mutableStateOf(0)
     var isEnd by mutableStateOf(false)
@@ -251,7 +251,7 @@ fun SearchPage(nav: NavHostController) {
                 value = SearchState.query,
                 onValueChange = { SearchState.query = it },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text(if (isJiehui) "搜索歌曲 / 专辑 / 歌手(解灰)" else "搜索 B 站视频 / UP主", style = MaterialTheme.typography.bodyMedium) },
+                placeholder = { Text(if (isJiehui) "搜索歌曲 / 专辑 / 歌手" else "搜索 B 站视频 / UP主", style = MaterialTheme.typography.bodyMedium) },
                 singleLine = true,
                 shape = RoundedCornerShape(24.dp),
                 colors = TextFieldDefaults.colors(
@@ -293,7 +293,7 @@ fun SearchPage(nav: NavHostController) {
                 label = { Text(if (isJiehui) "歌曲" else "视频") },
             )
             if (isJiehui) {
-                // 解灰:单曲/专辑/歌手(和网站搜索类型切换一致)
+                // 在线:单曲/专辑/歌手(和网站搜索类型切换一致)
                 Spacer(Modifier.width(8.dp))
                 FilterChip(
                     selected = SearchState.type == "album",
@@ -401,7 +401,7 @@ fun SearchPage(nav: NavHostController) {
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            if (isJiehui) "解灰音源:灰色/VIP 歌曲自动换源播放,也可以粘贴网易云歌单链接导入整个歌单" else "也可以粘贴 BV 号、视频链接或收藏夹链接,直接解析播放",
+                            if (isJiehui) "搜索歌曲、专辑或歌手,也可以粘贴歌单链接导入整个歌单" else "也可以粘贴 BV 号、视频链接或收藏夹链接,直接解析播放",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -600,13 +600,13 @@ fun Avatar(url: String?, size: Dp) {
     }
 }
 
-/** 粘贴解析弹窗:B站模式解析 BV/收藏夹;解灰模式粘贴网易云歌单链接导入整个歌单 */
+/** 粘贴解析弹窗:B站模式解析 BV/收藏夹;在线音乐模式粘贴音乐歌单链接导入整个歌单 */
 @Composable
 fun PasteDialog() {
     var text by remember { mutableStateOf("") }
     var running by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<String?>(null) }
-    // 解灰导入成功后切到成功态:已存歌单,可立即播放全部
+    // 在线导入成功后切到成功态:已存歌单,可立即播放全部
     var imported by remember { mutableStateOf<com.shiyin.player.jiehui.JiehuiPlaylist?>(null) }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
@@ -626,7 +626,7 @@ fun PasteDialog() {
                 } else {
                     Text(
                         if (isJiehui) {
-                            "粘贴网易云歌单链接(music.163.com/playlist?id=… 或 163cn.tv 短链)或歌单 ID,整单导入为本地歌单;私密歌单需要登录态,暂不支持"
+                            "粘贴歌单链接或歌单 ID,整单导入为本地歌单;私密歌单需要登录态,暂不支持"
                         } else {
                             "支持 BV/av 号、视频链接、b23.tv 短链、收藏夹链接或 ID;多P视频和收藏夹将创建为歌单"
                         },
@@ -679,7 +679,7 @@ fun PasteDialog() {
                                         Galbum(
                                             id = "jiehui-playlist-${pl.id}",
                                             title = pl.name,
-                                            author = "解灰导入",
+                                            author = "在线导入",
                                             cover = pl.cover,
                                             tracks = pl.tracks.toMutableList(),
                                         )

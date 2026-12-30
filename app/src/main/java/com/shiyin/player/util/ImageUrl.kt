@@ -2,8 +2,8 @@ package com.shiyin.player.util
 
 /**
  * 封面/头像图片 URL 统一升级 https:Android 默认禁 cleartext,
- * http 明文图(如网易云 detail 返回的 album.picUrl)会被 Coil/OkHttp 拦下不显示,
- * 而 B站/网易云图床都支持 https,直接换协议即可。
+ * http 明文图(如音乐平台 detail 返回的 album.picUrl)会被 Coil/OkHttp 拦下不显示,
+ * 而 B站/音乐平台图床都支持 https,直接换协议即可。
  *
  * 所有封面/头像的加载与下载入口(AsyncImage model、ImageRequest、
  * 原图查看/保存、媒体 artworkUri、头像入库)都应先过这里,不要再各写一份。

@@ -226,7 +226,7 @@ fun GalbumPage(nav: NavHostController, id: String) {
     var refreshing by remember { mutableStateOf(false) }
     var refreshProgress by remember { mutableStateOf<String?>(null) }
 
-    // 能识别来源的歌单才可刷新:收藏夹 fav<id> / 网易云歌单 jiehui-playlist-<id> /
+    // 能识别来源的歌单才可刷新:收藏夹 fav<id> / 音乐歌单 jiehui-playlist-<id> /
     // 专辑 jiehui-album-<id> / UP主 u<mid> / 多P视频 BV 号;本地自建(c<时间戳>)无来源不显示
     val refreshable = g != null && (
         Regex("""fav\d+""").matches(g.id) ||
@@ -704,7 +704,7 @@ fun UserPage(nav: NavHostController, mid: Long) {
     }
 }
 
-/* ================= 解灰专辑/歌手 ================= */
+/* ================= 在线专辑/歌手 ================= */
 
 /** 专辑发行日期:完整年月日(Asia/Shanghai);无数据不显示,只有年份数据只显示年份 */
 private fun jiehuiDate(publishTime: Long): String {
@@ -717,7 +717,7 @@ private fun jiehuiDate(publishTime: Long): String {
     }.format(java.util.Date(millis))
 }
 
-/** 解灰专辑行(搜索结果/歌手专辑列表共用) */
+/** 在线专辑行(搜索结果/歌手专辑列表共用) */
 @Composable
 fun JiehuiAlbumRow(album: com.shiyin.player.jiehui.JiehuiAlbum, onClick: () -> Unit) {
     Row(
@@ -776,7 +776,7 @@ fun JiehuiAlbumRow(album: com.shiyin.player.jiehui.JiehuiAlbum, onClick: () -> U
     }
 }
 
-/** 解灰歌手行 */
+/** 在线歌手行 */
 @Composable
 fun JiehuiArtistRow(artist: com.shiyin.player.jiehui.JiehuiArtist, onClick: () -> Unit) {
     Row(
@@ -825,7 +825,7 @@ fun JiehuiArtistRow(artist: com.shiyin.player.jiehui.JiehuiArtist, onClick: () -
     }
 }
 
-/** 解灰专辑详情:曲目列表,可播放全部/存为歌单,单曲可加入队列/歌单 */
+/** 在线专辑详情:曲目列表,可播放全部/存为歌单,单曲可加入队列/歌单 */
 @Composable
 fun JiehuiAlbumPage(nav: NavHostController, albumId: Long) {
     val known = SearchState.albums.firstOrNull { it.id == albumId }
@@ -915,7 +915,7 @@ fun JiehuiAlbumPage(nav: NavHostController, albumId: Long) {
                         Galbum(
                             id = "jiehui-album-$albumId",
                             title = album?.name ?: "专辑",
-                            author = album?.artist?.ifBlank { "解灰" } ?: "解灰",
+                            author = album?.artist?.ifBlank { "在线音乐" } ?: "在线音乐",
                             cover = album?.cover,
                             tracks = tracks.toMutableList(),
                         )
@@ -970,7 +970,7 @@ fun JiehuiAlbumPage(nav: NavHostController, albumId: Long) {
     }
 }
 
-/** 解灰歌手页:专辑列表(和网站一致走专辑路径),点专辑进曲目 */
+/** 在线歌手页:专辑列表(和网站一致走专辑路径),点专辑进曲目 */
 @Composable
 fun JiehuiArtistPage(nav: NavHostController, artistId: Long) {
     val artist = SearchState.artists.firstOrNull { it.id == artistId }

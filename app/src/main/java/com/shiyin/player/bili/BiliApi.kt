@@ -1392,7 +1392,7 @@ object BiliApi {
      * 多P条目顺便带上分P表。失败时原样返回。
      */
     suspend fun ensureMeta(track: Track): Track {
-        if (track.isJiehui) return track // 解灰曲目不走 B站补全
+        if (track.isJiehui) return track // 在线曲目不走 B站补全
         // 已有分P表时 cid 以分P表为准:旧 cid 可能是别的分P的,拿去请求
         // 字幕/playurl 会拿到错分P或空结果
         track.pages?.takeIf { it.isNotEmpty() }?.let { pages ->

@@ -20,13 +20,12 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
-/** 解灰专辑(专辑搜索/歌手专辑列表共用) */
+/** 在线专辑(专辑搜索/歌手专辑列表共用) */
 data class JiehuiAlbum(
     val id: Long,
     val name: String,
@@ -36,36 +35,30 @@ data class JiehuiAlbum(
     val size: Int, // 曲数
 )
 
-/** 解灰歌手 */
+/** 在线歌手 */
 data class JiehuiArtist(
     val id: Long,
     val name: String,
     val avatar: String?,
     val albumSize: Int,
     val musicSize: Int,
-    val alias: String,
-)
+    val alias: String)
 
 data class JiehuiAlbumResult(val items: List<JiehuiAlbum>, val numResults: Int, val isEnd: Boolean)
 data class JiehuiArtistResult(val items: List<JiehuiArtist>, val numResults: Int, val isEnd: Boolean)
 
-/** 粘贴导入的网易云歌单 */
+/** 粘贴导入的音乐歌单 */
 data class JiehuiPlaylist(
     val id: Long,
     val name: String,
     val cover: String?,
-    val tracks: List<Track>,
-)
+    val tracks: List<Track>)
 
 /**
- * 解灰音源:搜索类查询优先直连网易云官方免登录接口(music.163.com/api/...,
- * 解灰站本就是转发网易云,字段同构,直连更快),官方失败/被风控时自动回退
- * 解灰站同名接口保证可用;真正播放取链只走解灰站 /meting/?type=url
- * (302 到音频流,含音质与 stream 代理)。
+ * 在线音乐:搜索、专辑、歌手、歌单、歌词、封面全部直连音乐接口,
+ * 播放取链在本机完成(MusicSources),不依赖自有服务器。
  */
 object JiehuiApi {
-
-    const val BASE = "https://yy.lys.cn.eu.org"
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -85,7 +78,7 @@ object JiehuiApi {
             .build()
         BiliApi.http.newCall(req).execute().use { resp ->
             val body = resp.body?.string() ?: throw IOException("空响应")
-            if (!resp.isSuccessful) throw IOException("解灰服务返回 ${resp.code}")
+            if (!resp.isSuccessful) throw IOException("音乐服务返回 ${resp.code}")
             json.parseToJsonElement(body)
         }
     }
@@ -94,7 +87,7 @@ object JiehuiApi {
         URLEncoder.encode(v, "UTF-8").replace("+", "%20")
 
     /**
-     * 封面 URL 统一升级 https:网易云官方 detail 返回的 album.picUrl 是
+     * 封面 URL 统一升级 https:官方 detail 返回的 album.picUrl 是
      * http://p*.music.126.net 明文,Android 默认禁 cleartext,Coil 加载会被拦
      * (专辑/歌手搜索图是 https 所以正常,单曲补齐图全挂就是这个原因)。
      * music.126.net 支持 https,直接换协议即可。
@@ -104,19 +97,19 @@ object JiehuiApi {
             if (it.startsWith("http://")) "https://" + it.removePrefix("http://") else it
         }
 
-    /* ---------------- 网易云官方优先、解灰站回退 ---------------- */
+    /* ---------------- 直连音乐接口 ---------------- */
 
     private const val NETEASE = "https://music.163.com"
 
     /**
-     * 官方接口风控冷却:被限流/风控(code=-460、403、429)后 5 分钟内
-     * 直接走解灰站,不再每次搜索都先撞一次官方拖慢速度;其他失败冷却 60 秒。
+     * 接口风控记录:被限流/风控(code=-460、403、429)后记录冷却时间,
+     * 封面补齐等非关键请求在冷却期内跳过,避免反复撞限流。
      */
     @Volatile
     private var neteaseBlockedUntil = 0L
 
     /**
-     * 记录一次网易云官方失败并进入冷却(搜索/详情/封面 detail 直查共用
+     * 记录一次官方失败并进入冷却(搜索/详情/封面 detail 直查共用
      * 同一状态):风控码冷却 5 分钟,其他失败(含请求异常时 code=null)
      * 冷却 60 秒;code=200 不算失败,不进冷却。取 max 避免并发的普通
      * 失败把已有的风控长冷却缩短。
@@ -129,28 +122,18 @@ object JiehuiApi {
     }
 
     /**
-     * 先查网易云官方(带 Referer),code=200 才采用;失败/风控/格式不对
-     * 自动回退解灰站原接口。validate 供歌单等需要额外完整性校验的场景用,
-     * 校验不过同样回退。
+     * 直连音乐接口(带 Referer),code=200 才采用;validate 供歌单等
+     * 需要额外完整性校验的场景用,校验不过按失败处理。
      */
-    private suspend fun getJsonPreferNetease(
-        neteaseUrl: String,
-        jiehuiUrl: String,
-        validate: (JsonElement) -> Boolean = { (it.l("code") ?: -1L) == 200L },
-    ): JsonElement {
-        if (System.currentTimeMillis() >= neteaseBlockedUntil) {
-            val res = try {
-                getJson(neteaseUrl, referer = "$NETEASE/")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
-            if (res != null && validate(res)) return res
-            // code=200 但完整性校验不过(如歌单曲目截断/无歌词)不算风控,不进冷却
-            noteNeteaseFailure(res?.l("code"))
+    private suspend fun getJsonDirect(
+        url: String,
+        validate: (JsonElement) -> Boolean = { (it.l("code") ?: -1L) == 200L }): JsonElement {
+        val res = getJson(url, referer = "$NETEASE/")
+        if (!validate(res)) {
+            noteNeteaseFailure(res.l("code"))
+            throw IOException("音乐服务暂时不可用,请稍后再试")
         }
-        return getJson(jiehuiUrl)
+        return res
     }
 
     /* ---------------- 搜索 ---------------- */
@@ -161,11 +144,8 @@ object JiehuiApi {
      * 封面搜索接口不带直链,批量用 /song/detail 一次补齐(1 个请求)。
      */
     suspend fun search(keyword: String): SearchResult {
-        val res = getJsonPreferNetease(
-            "$NETEASE/api/cloudsearch/pc?s=${encodeParam(keyword)}&type=1&limit=30&offset=0",
-            "$BASE/cloudsearch?keywords=${encodeParam(keyword)}&limit=30",
-        )
-        if ((res.l("code") ?: -1L) != 200L) throw IOException("解灰搜索失败")
+        val res = getJsonDirect("$NETEASE/api/cloudsearch/pc?s=${encodeParam(keyword)}&type=1&limit=30&offset=0")
+        if ((res.l("code") ?: -1L) != 200L) throw IOException("搜索失败")
         val result = res.o("result")
         val songs = result?.a("songs")?.items().orEmpty()
         val total = result?.l("songCount")?.toInt() ?: songs.size
@@ -178,11 +158,8 @@ object JiehuiApi {
     /** 专辑搜索(type=10,和网站单曲/专辑切换一致),每页 30,offset 分页 */
     suspend fun searchAlbums(keyword: String, page: Int): JiehuiAlbumResult {
         val offset = (page - 1) * 30
-        val res = getJsonPreferNetease(
-            "$NETEASE/api/cloudsearch/pc?s=${encodeParam(keyword)}&type=10&limit=30&offset=$offset",
-            "$BASE/cloudsearch?keywords=${encodeParam(keyword)}&type=10&limit=30&offset=$offset",
-        )
-        if ((res.l("code") ?: -1L) != 200L) throw IOException("解灰专辑搜索失败")
+        val res = getJsonDirect("$NETEASE/api/cloudsearch/pc?s=${encodeParam(keyword)}&type=10&limit=30&offset=$offset")
+        if ((res.l("code") ?: -1L) != 200L) throw IOException("专辑搜索失败")
         val result = res.o("result")
         val albums = result?.a("albums")?.items().orEmpty().mapNotNull { formatAlbum(it) }
         val total = result?.l("albumCount")?.toInt() ?: albums.size
@@ -193,11 +170,8 @@ object JiehuiApi {
     /** 歌手搜索(type=100),每页 30,offset 分页 */
     suspend fun searchArtists(keyword: String, page: Int): JiehuiArtistResult {
         val offset = (page - 1) * 30
-        val res = getJsonPreferNetease(
-            "$NETEASE/api/cloudsearch/pc?s=${encodeParam(keyword)}&type=100&limit=30&offset=$offset",
-            "$BASE/cloudsearch?keywords=${encodeParam(keyword)}&type=100&limit=30&offset=$offset",
-        )
-        if ((res.l("code") ?: -1L) != 200L) throw IOException("解灰歌手搜索失败")
+        val res = getJsonDirect("$NETEASE/api/cloudsearch/pc?s=${encodeParam(keyword)}&type=100&limit=30&offset=$offset")
+        if ((res.l("code") ?: -1L) != 200L) throw IOException("歌手搜索失败")
         val result = res.o("result")
         val artists = result?.a("artists")?.items().orEmpty().mapNotNull { formatArtist(it) }
         val total = result?.l("artistCount")?.toInt() ?: artists.size
@@ -208,10 +182,7 @@ object JiehuiApi {
     /** 歌手专辑列表:/artist/album?id=&limit=50,offset 分页,more 表示还有下一页 */
     suspend fun artistAlbums(artistId: Long, page: Int): JiehuiAlbumResult {
         val offset = (page - 1) * 50
-        val res = getJsonPreferNetease(
-            "$NETEASE/api/artist/albums/$artistId?limit=50&offset=$offset",
-            "$BASE/artist/album?id=$artistId&limit=50&offset=$offset",
-        )
+        val res = getJsonDirect("$NETEASE/api/artist/albums/$artistId?limit=50&offset=$offset")
         if ((res.l("code") ?: -1L) != 200L) throw IOException("获取歌手专辑失败")
         val albums = res.a("hotAlbums")?.items().orEmpty().mapNotNull { formatAlbum(it) }
         val total = res.o("artist")?.l("albumSize")?.toInt() ?: albums.size
@@ -221,10 +192,10 @@ object JiehuiApi {
 
     /**
      * 专辑曲目:/album?id= 返回 album + songs[](mp3Url 是占位不可播,
-     * 播放仍走 meting 取链)。返回专辑信息 to 曲目列表,封面用专辑图补齐。
+     * 播放时本地取链)。返回专辑信息 to 曲目列表,封面用专辑图补齐。
      */
     suspend fun albumTracks(albumId: Long): Pair<JiehuiAlbum?, List<Track>> {
-        val res = getJsonPreferNetease("$NETEASE/api/album/$albumId", "$BASE/album?id=$albumId")
+        val res = getJsonDirect("$NETEASE/api/album/$albumId")
         if ((res.l("code") ?: -1L) != 200L) throw IOException("获取专辑曲目失败")
         val album = res.o("album")?.let { formatAlbum(it) }
         val songs = res.a("songs")?.items().orEmpty()
@@ -233,7 +204,7 @@ object JiehuiApi {
         tracks = if (!album?.cover.isNullOrBlank()) {
             tracks.map { if (it.cover.isNullOrBlank()) it.copy(cover = album.cover) else it }
         } else {
-            // 专辑本身没封面时逐首补(网易云官方优先),别整页空白
+            // 专辑本身没封面时逐首补(官方优先),别整页空白
             fillCovers(tracks)
         }
         return album to tracks
@@ -242,7 +213,7 @@ object JiehuiApi {
     /* ---------------- 粘贴歌单导入(同网站搜索框粘贴歌单链接) ---------------- */
 
     /**
-     * 从粘贴文本解析网易云歌单 id:完整链接(music.163.com/playlist?id=、
+     * 从粘贴文本解析音乐歌单 id:完整链接(music.163.com/playlist?id=、
      * #/playlist?id=)、163cn.tv 短链(跟随重定向取最终地址)、纯数字 id。
      * 解析不到返回 null。
      */
@@ -278,31 +249,36 @@ object JiehuiApi {
      */
     suspend fun importPlaylist(
         text: String,
-        onProgress: (loaded: Int, total: Int) -> Unit = { _, _ -> },
-    ): JiehuiPlaylist {
+        onProgress: (loaded: Int, total: Int) -> Unit = { _, _ -> }): JiehuiPlaylist {
         val id = parsePlaylistId(text)
-            ?: throw IOException("没识别到歌单链接,请粘贴网易云歌单链接或歌单 ID")
+            ?: throw IOException("没识别到歌单链接,请粘贴歌单链接或歌单 ID")
         onProgress(0, 0)
-        // 官方 v3 歌单详情优先;曲目不完整(只有 trackIds、tracks 被截断)时回退解灰站拿全量
-        val res = getJsonPreferNetease(
-            "$NETEASE/api/v3/playlist/detail?id=$id&n=100000&s=8",
-            "$BASE/playlist/detail?id=$id",
+        // v3 歌单详情;曲目被截断时按 trackIds 分批补齐
+        val res = getJsonDirect("$NETEASE/api/v3/playlist/detail?id=$id&n=100000&s=8",
             validate = { r ->
                 val pl = r.o("playlist") ?: r.o("result")
                 val trackCount = pl?.l("trackCount") ?: 0L
                 val got = pl?.a("tracks")?.items()?.size ?: 0
-                (r.l("code") ?: -1L) == 200L && pl != null && got > 0 && got >= trackCount
-            },
-        )
+                (r.l("code") ?: -1L) == 200L && pl != null && (got > 0 || trackCount > 0)
+            })
         if (res.s("needCookie") == "true") {
-            throw IOException("这是私密歌单,需要网易云登录态才能读取,拾音暂不支持填 Cookie,请改用公开歌单")
+            throw IOException("这是私密歌单,需要登录态才能读取,暂不支持,请改用公开歌单")
         }
         if ((res.l("code") ?: -1L) != 200L) {
             throw IOException(res.s("msg") ?: "歌单加载失败,可能不存在或已被删除")
         }
         val pl = res.o("playlist") ?: res.o("result")
             ?: throw IOException("歌单加载失败,可能不存在或已被删除")
-        val songs = pl.a("tracks")?.items().orEmpty()
+        var songs = pl.a("tracks")?.items().orEmpty()
+        // 曲目被截断时按 trackIds 分批补齐缺失歌曲
+        val trackIds = pl.a("trackIds")?.items().orEmpty().mapNotNull { it.l("id") }
+        if (trackIds.size > songs.size) {
+            val have = songs.mapNotNull { it.l("id") }.toSet()
+            val missingIds = trackIds.filter { it !in have }
+            val extra = fetchSongsByIds(missingIds)
+            val byId = (songs + extra).associateBy { it.l("id") }
+            songs = trackIds.mapNotNull { byId[it] }.ifEmpty { songs }
+        }
         val total = pl.l("trackCount")?.toInt() ?: songs.size
         val cover = pl.s("coverImgUrl").https()
         val tracks = mutableListOf<Track>()
@@ -325,8 +301,26 @@ object JiehuiApi {
             id = id,
             name = pl.s("name")?.takeIf { it.isNotBlank() } ?: "导入歌单",
             cover = cover,
-            tracks = deduped,
-        )
+            tracks = deduped)
+    }
+
+    /** 按歌曲 id 分批查详情(歌单曲目补齐用),失败返回已拿到的部分 */
+    private suspend fun fetchSongsByIds(ids: List<Long>): List<JsonElement> {
+        val out = mutableListOf<JsonElement>()
+        for (chunk in ids.chunked(50)) {
+            val res = try {
+                getJson(
+                    "$NETEASE/api/song/detail/?id=${chunk.first()}&ids=[${chunk.joinToString(",")}]",
+                    referer = "$NETEASE/",
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                continue
+            }
+            out += res.a("songs")?.items().orEmpty()
+        }
+        return out
     }
 
     private fun formatAlbum(v: JsonElement): JiehuiAlbum? {
@@ -339,8 +333,7 @@ object JiehuiApi {
             artist = artists.joinToString(" / ").ifBlank { v.o("artist")?.s("name") ?: "" },
             cover = v.s("picUrl").https() ?: v.s("blurPicUrl").https(),
             publishTime = v.l("publishTime") ?: 0L,
-            size = v.l("size")?.toInt() ?: 0,
-        )
+            size = v.l("size")?.toInt() ?: 0)
     }
 
     private fun formatArtist(v: JsonElement): JiehuiArtist? {
@@ -353,8 +346,7 @@ object JiehuiApi {
             avatar = v.s("img1v1Url").https() ?: v.s("picUrl").https(),
             albumSize = v.l("albumSize")?.toInt() ?: 0,
             musicSize = v.l("musicSize")?.toInt() ?: 0,
-            alias = alias.joinToString(" / "),
-        )
+            alias = alias.joinToString(" / "))
     }
 
     private fun formatSong(v: JsonElement): Track? {
@@ -372,8 +364,7 @@ object JiehuiApi {
             albumId = album?.l("id")?.takeIf { it > 0 },
             duration = ((v.l("duration") ?: v.l("dt") ?: 0L) / 1000L).toInt(),
             pagesCount = 1,
-            pubdate = (album?.l("publishTime") ?: 0L) / 1000L,
-        )
+            pubdate = (album?.l("publishTime") ?: 0L) / 1000L)
     }
 
     /** 简单相关性排序:歌名完全/包含匹配、歌手匹配加分,同分保持服务端顺序 */
@@ -422,7 +413,7 @@ object JiehuiApi {
      * 批量补封面。根源:搜索接口 album 只有 picId 没有 picUrl,封面全靠 detail 补;
      * 而 detail 批量请求会丢歌(返回 songs 少于请求 ids),旧逻辑只发一次批量、
      * 缺失的不重试,丢的那几首就一直没封面。
-     * 现在分层补:网易云官方 detail 批量 -> 解灰站 detail 批量 -> 逐首单查重试
+     * 现在分层补:官方 detail 批量 -> 在线音乐 detail 批量 -> 逐首单查重试
      * -> 按专辑 id 查 /album 取图。逐首/专辑阶段限并发 4,大歌单 thorough=false
      * 时只做批量阶段,避免请求打爆服务。
      */
@@ -432,14 +423,9 @@ object JiehuiApi {
         val covers = mutableMapOf<Long, String>()
         var missing = need.mapNotNull { it.songId }.distinct()
 
-        // 1) 网易云官方批量(封面本来就来自网易云,优先直查)
+        // 1) 官方批量(封面本来就来自音乐平台,优先直查)
         covers += neteaseDetailCovers(missing)
         missing = missing.filter { it !in covers }
-        // 2) 解灰站批量备选
-        if (missing.isNotEmpty()) {
-            covers += jiehuiDetailCovers(missing)
-            missing = missing.filter { it !in covers }
-        }
         // 3) 批量丢歌的逐首单查重试(两边各试一次),限并发
         if (thorough && missing.isNotEmpty()) {
             val sem = Semaphore(4)
@@ -448,7 +434,6 @@ object JiehuiApi {
                     async {
                         sem.withPermit {
                             val pic = neteaseDetailCovers(listOf(id))[id]
-                                ?: jiehuiDetailCovers(listOf(id))[id]
                             pic?.let { id to it }
                         }
                     }
@@ -479,8 +464,8 @@ object JiehuiApi {
     }
 
     /**
-     * 网易云官方免登录 detail:ids=[1,2] 批量,返回 歌曲id->album.picUrl;失败返回空。
-     * 与搜索共用风控冷却:冷却期内不直查(调用方随即回退解灰站 detail),
+     * 官方免登录 detail:ids=[1,2] 批量,返回 歌曲id->album.picUrl;失败返回空。
+     * 与搜索共用风控冷却:冷却期内不直查(调用方随即回退在线音乐 detail),
      * 直查被风控/失败也写入同一冷却,不再每次补封面都先撞一次官方。
      */
     private suspend fun neteaseDetailCovers(ids: List<Long>): Map<Long, String> {
@@ -492,8 +477,7 @@ object JiehuiApi {
             val res = try {
                 getJson(
                     "$NETEASE/api/song/detail/?id=${chunk.first()}&ids=[$joined]",
-                    referer = "$NETEASE/",
-                )
+                    referer = "$NETEASE/")
             } catch (e: CancellationException) {
                 throw e // 切歌/取消搜索时不能吞掉,否则旧请求结果还会回写
             } catch (_: Exception) {
@@ -504,25 +488,6 @@ object JiehuiApi {
             // 无 code 字段但带 songs 的响应仍按原样解析,不误判为风控
             if (code != null && code != 200L) {
                 noteNeteaseFailure(code)
-                continue
-            }
-            val got = parseDetailCovers(res)
-            cacheVerifiedCovers(got)
-            out += got
-        }
-        return out
-    }
-
-    /** 解灰站 detail 批量备选,分批 50;失败返回已拿到的部分 */
-    private suspend fun jiehuiDetailCovers(ids: List<Long>): Map<Long, String> {
-        if (ids.isEmpty()) return emptyMap()
-        val out = mutableMapOf<Long, String>()
-        for (chunk in ids.chunked(50)) {
-            val res = try {
-                getJson("$BASE/song/detail?ids=${chunk.joinToString(",")}")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
                 continue
             }
             val got = parseDetailCovers(res)
@@ -553,10 +518,10 @@ object JiehuiApi {
     private fun coverBase(url: String?): String =
         url.https()?.substringBefore('?')?.trim().orEmpty()
 
-    /** 专辑封面兜底:网易云官方 /api/album/<id> 优先,解灰站 /album 备选;失败返回 null */
+    /** 专辑封面兜底:官方 /api/album/<id> 优先,在线音乐 /album 备选;失败返回 null */
     private suspend fun albumCover(albumId: Long): String? {
         val res = try {
-            getJsonPreferNetease("$NETEASE/api/album/$albumId", "$BASE/album?id=$albumId")
+            getJsonDirect("$NETEASE/api/album/$albumId")
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -583,7 +548,7 @@ object JiehuiApi {
     }
 
     /**
-     * 播放/入歌单前补封面(对应 BiliApi.ensureMeta 的解灰版),失败原样返回。
+     * 播放/入歌单前补封面(对应 BiliApi.ensureMeta 的在线版),失败原样返回。
      * 已存歌单里 cover 为空的旧曲目也走这里懒补齐,不改存量数据格式。
      */
     suspend fun ensureCover(track: Track, verify: Boolean = true): Track {
@@ -611,7 +576,6 @@ object JiehuiApi {
         // (旧逻辑空封面绕过冷却,每次播放都重新打一轮 detail)
         if (coolingDown) return base
         val correct = neteaseDetailCovers(listOf(songId))[songId]
-            ?: jiehuiDetailCovers(listOf(songId))[songId]
         if (correct.isNullOrBlank()) {
             coverVerifyFailedAt[songId] = System.currentTimeMillis()
             // 本次失败后只再做一轮含专辑图兜底的补齐;之后进入冷却,
@@ -626,36 +590,27 @@ object JiehuiApi {
     /* ---------------- 歌词 ---------------- */
 
     /**
-     * 歌词:解灰站 /lyric 优先(用户要求显示解灰网站那边得到的歌词;
-     * 此前网易云官方优先时解灰歌词整批显示不出来),解灰站拿不到/为空
-     * 再查网易云官方 /api/song/lyric 备选。两边都返回 lrc.lyric
+     * 歌词:在线音乐 /lyric 优先(用户要求显示在线音乐那边得到的歌词;
+     * 此前官方优先时在线歌词整批显示不出来),在线音乐拿不到/为空
+     * 再查官方 /api/song/lyric 备选。两边都返回 lrc.lyric
      * (LRC 时间轴文本),解析为歌词行;都失败返回空(UI 显示「无字幕」)。
      */
     suspend fun getLyrics(songId: Long): List<LyricLine> = getLyricsResult(songId).lines
 
     /**
-     * 带质量版:解灰站成功=FULL;解灰站失败/为空降级网易云=DEGRADED
-     * (LyricsStore 只短 TTL 缓存,之后会重试解灰站);都失败=EMPTY。
+     * 带质量版:在线音乐成功=FULL;在线音乐失败/为空降级音乐平台=DEGRADED
+     * (LyricsStore 只短 TTL 缓存,之后会重试在线音乐);都失败=EMPTY。
      */
     suspend fun getLyricsResult(songId: Long): LyricResult {
-        val fromJiehui = fetchLyrics("$BASE/lyric?id=$songId", referer = null)
-        if (fromJiehui.isNotEmpty()) {
-            return LyricResult(
-                fromJiehui.first().lines, LyricQuality.FULL, "jiehui",
-                tracks = fromJiehui, defaultTrackId = "original",
-            )
-        }
-        val fromNetease = fetchLyrics(
+        val tracks = fetchLyrics(
             "$NETEASE/api/song/lyric?id=$songId&lv=-1&kv=-1&tv=-1",
             referer = "$NETEASE/",
         )
-        if (fromNetease.isNotEmpty()) {
-            return LyricResult(
-                fromNetease.first().lines, LyricQuality.DEGRADED, "netease-fallback",
-                tracks = fromNetease, defaultTrackId = "original",
-            )
-        }
-        return LyricResult.EMPTY
+        if (tracks.isEmpty()) return LyricResult.EMPTY
+        return LyricResult(
+            tracks.first().lines, LyricQuality.FULL, "online",
+            tracks = tracks, defaultTrackId = "original",
+        )
     }
 
     /**
@@ -704,14 +659,8 @@ object JiehuiApi {
         }
     }
 
-    /* ---------------- 取链 ---------------- */
+    /* ---------------- 取链(本地解析) ---------------- */
 
-    /**
-     * 播放地址:/meting/?type=url&id=&br=&stream=1 返回 302 跳转到音频流,
-     * stream=1 走站内代理(防防盗链、支持 Range),ExoPlayer 跟随重定向即可。
-     * 音质沿用现有设置:low=128K / standard=192K / high=320K / lossless=无损(br=2000)。
-     * retry=true 时带 retry=1 让服务端丢弃缓存重新探测(播放失败重试用)。
-     */
     private fun brOf(quality: String): String = when (quality) {
         "low" -> "128"
         "standard" -> "192"
@@ -719,45 +668,55 @@ object JiehuiApi {
         else -> "320"
     }
 
-    fun streamUrl(songId: Long, quality: String, retry: Boolean = false): String {
-        val base = "$BASE/meting/?type=url&id=$songId&br=${brOf(quality)}&stream=1"
-        return if (retry) "$base&retry=1" else base
-    }
-
     /* ---------------- 已解析播放地址缓存(只缓存地址,不缓存音频) ---------------- */
 
     private data class ResolvedUrl(val url: String, val expiresAt: Long)
 
     /**
-     * songId|br -> 已解析地址(meting 302 的 Location,stream=1 时为站内代理地址)。
-     * 歌单循环播放时命中缓存直接打开代理地址,不再每次请求 meting 重新取链;
-     * 音频本身不落盘、不占本地空间。地址内含的真实直链可能带时效签名,
-     * 缓存 2 小时,播放失败重试(force)时立即失效并带 retry=1 重新解析。
+     * songId|br -> 已解析的真实音频地址。循环播放命中缓存不重复取链;
+     * 地址可能带时效签名,缓存 2 小时,播放失败重试(force)时立即失效重探。
      */
     private val resolvedUrlCache = ConcurrentHashMap<String, ResolvedUrl>()
     private const val RESOLVED_URL_TTL_MS = 2 * 60 * 60 * 1000L
-
-    /** 不跟随重定向的客户端:只拿 meting 的 302 Location,不下载音频正文 */
-    private val noRedirectHttp: OkHttpClient by lazy {
-        BiliApi.http.newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
-    }
 
     fun invalidateResolvedUrl(songId: Long, quality: String) {
         resolvedUrlCache.remove("$songId|${brOf(quality)}")
     }
 
+    /** 官方明文取链兜底:部分歌曲只返回试听片段,所以只在本地多源全灭时用 */
+    private fun officialUrl(songId: Long, quality: String): String? {
+        val br = when (quality) {
+            "low" -> 128000
+            "standard" -> 192000
+            "lossless" -> 999000
+            else -> 320000
+        }
+        return try {
+            val req = Request.Builder()
+                .url("$NETEASE/api/song/enhance/player/url?id=$songId&ids=[$songId]&br=$br")
+                .header("User-Agent", BiliApi.UA)
+                .header("Referer", "$NETEASE/")
+                .header("Cookie", "os=pc; appver=8.9.70")
+                .build()
+            BiliApi.http.newCall(req).execute().use { resp ->
+                val root = json.parseToJsonElement(resp.body?.string().orEmpty())
+                val first = root.a("data")?.items()?.firstOrNull()
+                if (first?.l("code") == 200L) first.s("url")?.takeIf { it.startsWith("http") } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
-     * 解析可直接播放的地址:先查缓存,未命中才请求 meting 拿 302 Location 并缓存。
-     * force=true(播放失败重试)先失效旧地址,再带 retry=1 让服务端重新探测。
-     * 解析不到 Location(无音源 404 / 网络异常)时回退返回 meting 地址本身且不缓存,
-     * 交给播放器按原有路径打开并走失败重试/跳曲逻辑,不改变失败语义。
+     * 解析可直接播放的真实音频地址:先查缓存,未命中在本机并发询问多个
+     * 音乐接口(MusicSources),全灭再用官方明文接口兜底。
+     * force=true(播放失败重试)先失效旧地址重新探测。
+     * 全部失败返回空串,由播放器走现有失败重试/跳曲逻辑。
      * 阻塞调用:只在播放器 DataSource 线程或 IO 线程使用。
      */
     fun resolveStreamUrl(songId: Long, quality: String, force: Boolean = false): String {
-        if (songId <= 0) return streamUrl(songId, quality, retry = force)
+        if (songId <= 0) return ""
         val key = "$songId|${brOf(quality)}"
         if (force) {
             resolvedUrlCache.remove(key)
@@ -767,29 +726,8 @@ object JiehuiApi {
                 resolvedUrlCache.remove(key, hit)
             }
         }
-        val meting = streamUrl(songId, quality, retry = force)
-        val resolved = try {
-            val req = Request.Builder().url(meting)
-                .header("User-Agent", BiliApi.UA)
-                .header("Accept", "*/*")
-                .build()
-            noRedirectHttp.newCall(req).execute().use { resp ->
-                if (resp.code in intArrayOf(301, 302, 303, 307, 308)) {
-                    resp.header("Location")?.takeIf { it.isNotBlank() }?.let { loc ->
-                        when {
-                            loc.startsWith("http://") || loc.startsWith("https://") -> loc
-                            loc.startsWith("/") -> BASE + loc
-                            else -> "$BASE/$loc"
-                        }
-                    }
-                } else {
-                    null
-                }
-            }
-        } catch (_: Exception) {
-            null
-        }
-        if (resolved == null) return meting
+        val resolved = MusicSources.resolve(songId, quality) ?: officialUrl(songId, quality)
+            ?: return ""
         if (resolvedUrlCache.size > 256) {
             val now = System.currentTimeMillis()
             resolvedUrlCache.entries.removeIf { it.value.expiresAt <= now }
