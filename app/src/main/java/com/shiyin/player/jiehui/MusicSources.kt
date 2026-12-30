@@ -148,15 +148,6 @@ object MusicSources {
         )
     }
 
-    private fun srcGdmusic(round: Round, id: Long, br: Int, scale: Double): String? =
-        pickUrl(
-            get(
-                round,
-                "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=$id&br=$br",
-                (2500 * scale).toLong(), true,
-            )
-        )
-
     /** 先不跟随重定向取 Location;请求成功但没拿到地址时跟随重定向再试一次 */
     private fun twoStage(round: Round, url: String, timeoutMs: Long): String? {
         val first = get(round, url, timeoutMs, false) ?: return null
@@ -403,24 +394,17 @@ object MusicSources {
     fun resolve(songId: Long, quality: String): String? {
         if (songId <= 0) return null
         val lossless = quality == "lossless"
-        val br = when (quality) {
-            "low" -> 128
-            "standard" -> 192
-            "lossless" -> 999
-            else -> 320
-        }
-        return probe(songId, lossless, br, scale = 1.0, budgetMs = 5000)
-            ?: probe(songId, lossless, br, scale = 2.2, budgetMs = 8000)
+        return probe(songId, lossless, scale = 1.0, budgetMs = 5000)
+            ?: probe(songId, lossless, scale = 2.2, budgetMs = 8000)
     }
 
-    private fun probe(songId: Long, lossless: Boolean, br: Int, scale: Double, budgetMs: Long): String? {
+    private fun probe(songId: Long, lossless: Boolean, scale: Double, budgetMs: Long): String? {
         val round = Round()
         val tasks: List<Callable<String?>> = listOf(
             Callable { srcQijieya(round, songId, scale) },
             Callable { srcOi(round, songId, scale) },
             Callable { srcDdyr(round, songId, lossless, scale) },
             Callable { srcByfuns(round, songId, lossless, scale) },
-            Callable { srcGdmusic(round, songId, br, scale) },
             Callable { srcMsls(round, songId, scale) },
             Callable { srcBodian(round, songId, lossless, scale) },
             Callable { srcKuwo(round, songId, scale) },
