@@ -49,6 +49,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.shiyin.player.R
+import com.shiyin.player.jiehui.MusicSources
 import coil3.compose.AsyncImage
 import com.shiyin.player.bili.BiliApi
 import com.shiyin.player.bili.BiliAuth
@@ -551,6 +552,13 @@ fun SettingsTab() {
                 )
                 Spacer(Modifier.height(8.dp))
             }
+            // 音源统计:各取链接口平均耗时与成功率,自适应排序依据
+            Text(
+                MusicSources.statsSummary(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
             val uriHandler = LocalUriHandler.current
             Text(
                 "GitHub:github.com/lysdgit/shiyin",

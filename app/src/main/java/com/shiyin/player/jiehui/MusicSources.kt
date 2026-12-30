@@ -1,5 +1,7 @@
 package com.shiyin.player.jiehui
 
+import android.content.Context
+import android.content.SharedPreferences
 import com.shiyin.player.bili.BiliApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -331,29 +333,111 @@ object MusicSources {
         return null
     }
 
-    /* ---------------- 并发探测 ---------------- */
+    /* ---------------- 音源统计与自适应排序 ---------------- */
 
     /**
-     * 分层并发探测,第一个返回地址的立即采用并取消其余请求。
-     * 第一层是实测快且稳的接口(oi/msls/qijieya/byfuns ID 直换链
-     * 1-2 秒;bodian 解锁缓存命中后搜索+取链约 1.2 秒,首次解锁
-     * 慢也只是赛跑中的一个参赛者,早停不受影响),立即并发;
-     * 第二层只剩 ddyr(慢但稳),等第一层全部失败、或跑满
-     * 1.5 秒仍无命中才启动,与第一层剩余请求继续赛跑——
-     * 多数歌曲只发第一层 5 组请求,
-     * 不被慢接口拖累流量与耗电,取链时间仍等于最快命中者。
-     * 两层都失败时自动第二轮放宽超时全量再探(弱网下收紧的超时
-     * 很容易全军覆没,直接失败就会跳歌),仍全灭才返回 null。
+     * 每源滚动统计:指数加权平均耗时(alpha=0.25,约最近 10-20 次
+     * 样本权重最高)+ 成功/失败计数。被早停取消的请求不计失败;
+     * bodian 冷启动解锁耗时单独标记,不进耗时统计(只记成功),
+     * 免得一次解锁把它排到最后。数据存 SharedPreferences,重启不丢。
+     */
+    private class Stat(var ewmaMs: Double = 0.0, var ok: Int = 0, var fail: Int = 0) {
+        val samples: Int get() = ok + fail
+        val rate: Double get() = if (samples == 0) 1.0 else ok.toDouble() / samples
+        // 综合分越小越优先:耗时 + 失败率惩罚(全失败约 +3 秒)
+        fun score(defaultMs: Double): Double =
+            (if (samples == 0) defaultMs else ewmaMs) + (1.0 - rate) * 3000.0
+    }
+
+    private val stats = ConcurrentHashMap<String, Stat>()
+    @Volatile private var prefs: SharedPreferences? = null
+    @Volatile private var resolveCount = 0
+
+    fun init(context: Context) {
+        val p = context.applicationContext
+            .getSharedPreferences("source_stats", Context.MODE_PRIVATE)
+        prefs = p
+        resolveCount = p.getInt("resolve_count", 0)
+        for (name in SOURCE_NAMES) {
+            val raw = p.getString(name, null) ?: continue
+            val parts = raw.split(",")
+            if (parts.size == 3) {
+                stats[name] = Stat(
+                    parts[0].toDoubleOrNull() ?: 0.0,
+                    parts[1].toIntOrNull() ?: 0,
+                    parts[2].toIntOrNull() ?: 0,
+                )
+            }
+        }
+    }
+
+    private fun record(name: String, elapsedMs: Long, success: Boolean, cold: Boolean) {
+        val st = stats.getOrPut(name) { Stat() }
+        synchronized(st) {
+            if (success) st.ok++ else st.fail++
+            if (!cold) {
+                st.ewmaMs = if (st.samples <= 1 || st.ewmaMs == 0.0) elapsedMs.toDouble()
+                else st.ewmaMs * 0.75 + elapsedMs * 0.25
+            }
+            // 计数封顶防老数据权重过大:超 40 次整体减半,保持滚动性
+            if (st.samples > 40) { st.ok /= 2; st.fail /= 2 }
+        }
+        prefs?.edit()
+            ?.putString(name, "${st.ewmaMs},${st.ok},${st.fail}")
+            ?.putInt("resolve_count", resolveCount)
+            ?.apply()
+    }
+
+    /** 设置页展示:各音源平均耗时与成功率(内部信息,用户自己看) */
+    fun statsSummary(): String {
+        if (stats.values.all { it.samples == 0 }) return "音源统计:暂无样本"
+        return SOURCE_NAMES.joinToString("\n") { name ->
+            val st = stats[name]
+            if (st == null || st.samples == 0) "$name:暂无样本"
+            else "$name:平均 ${st.ewmaMs.toInt()}ms,成功率 ${(st.rate * 100).toInt()}%(${st.samples} 次)"
+        }
+    }
+
+    /* ---------------- 并发探测 ---------------- */
+
+    private val SOURCE_NAMES = listOf("oi", "msls", "qijieya", "byfuns", "bodian", "ddyr")
+
+    // 无样本时的默认预期耗时(实测),决定初始排序
+    private val DEFAULT_MS = mapOf(
+        "byfuns" to 1100.0, "msls" to 1400.0, "qijieya" to 1700.0,
+        "oi" to 2000.0, "bodian" to 1500.0, "ddyr" to 2800.0,
+    )
+
+    private data class SourceTask(val name: String, val run: (Round) -> String?)
+
+    private fun sourceTasks(songId: Long, lossless: Boolean, scale: Double): List<SourceTask> =
+        listOf(
+            SourceTask("oi") { playable(it, srcOi(it, songId, scale)) },
+            SourceTask("msls") { playable(it, srcMsls(it, songId, scale)) },
+            SourceTask("qijieya") { playable(it, srcQijieya(it, songId, scale)) },
+            SourceTask("byfuns") { playable(it, srcByfuns(it, songId, lossless, scale)) },
+            SourceTask("bodian") { playable(it, srcBodian(it, songId, lossless, scale)) },
+            SourceTask("ddyr") { playable(it, srcDdyr(it, songId, lossless, scale)) },
+        )
+
+    /**
+     * 取链:样本不足(<5 次总样本)或每第 10 首探索时,用固定分层
+     * (第一层 5 个快源立即并发,ddyr 延后兜底),保证每个音源
+     * 偶尔都被探测到、排名不僵死;样本足够后按统计综合分排序,
+     * 先启动最快的 3 个,800ms 无命中再启动其余(ddyr 统计极好
+     * 时也能进前三提前)。音源变慢/挂掉后,失败与耗时立刻进
+     * 统计,几首歌内自动降级。两轮都失败返回 null。
      * quality: low / standard / high / lossless。
      */
     fun resolve(songId: Long, quality: String): String? {
         if (songId <= 0) return null
         val lossless = quality == "lossless"
-        // 坏歌等待预算:单次取链两轮共约 7 秒,播放器再重试 1 次,
-        // 全灭约 14 秒跳过,不再叠乘到几十秒。代价是弱网下第二轮
-        // 放宽幅度变小,极慢的接口可能来不及返回——靠播放器重试兜底
-        return probe(songId, lossless, scale = 1.0, budgetMs = 5000, tiered = true)
-            ?: probe(songId, lossless, scale = 1.6, budgetMs = 4500, tiered = false)
+        resolveCount++
+        val totalSamples = stats.values.sumOf { it.samples }
+        val explore = resolveCount % 10 == 0
+        val adaptive = totalSamples >= 5 && !explore
+        return probe(songId, lossless, scale = 1.0, budgetMs = 5000, adaptive = adaptive)
+            ?: probe(songId, lossless, scale = 1.6, budgetMs = 4500, adaptive = false)
     }
 
     /** 最近一次取链诊断(供播放失败提示,不含平台名) */
@@ -387,68 +471,87 @@ object MusicSources {
         }
     }
 
+    private data class Outcome(
+        val name: String, val url: String?, val elapsedMs: Long, val cold: Boolean,
+    )
+
     private fun probe(
-        songId: Long, lossless: Boolean, scale: Double, budgetMs: Long, tiered: Boolean,
+        songId: Long, lossless: Boolean, scale: Double, budgetMs: Long, adaptive: Boolean,
     ): String? {
         val round = Round()
-        val tier1: List<Callable<String?>> = listOf(
-            Callable { playable(round, srcOi(round, songId, scale)) },
-            Callable { playable(round, srcMsls(round, songId, scale)) },
-            Callable { playable(round, srcQijieya(round, songId, scale)) },
-            Callable { playable(round, srcByfuns(round, songId, lossless, scale)) },
-            Callable { playable(round, srcBodian(round, songId, lossless, scale)) },
-        )
-        val tier2: List<Callable<String?>> = listOf(
-            Callable { playable(round, srcDdyr(round, songId, lossless, scale)) },
-        )
-        val pool = Executors.newFixedThreadPool(tier1.size + tier2.size)
-        try {
-            val completion = ExecutorCompletionService<String?>(pool)
-            tier1.forEach { completion.submit(it) }
-            var submitted = tier1.size
-            var completed = 0
-            var tier2Started = !tiered
-            if (!tiered) {
-                tier2.forEach { completion.submit(it) }
-                submitted += tier2.size
+        val all = sourceTasks(songId, lossless, scale)
+        // 分波次启动:自适应先跑最快 3 个,800ms 后其余;
+        // 固定分层先跑第一层 5 个,1.5 秒后 ddyr 兜底
+        val (wave1, wave2, wave2DelayMs) = if (adaptive) {
+            val sorted = all.sortedBy {
+                stats[it.name]?.score(DEFAULT_MS[it.name] ?: 2000.0)
+                    ?: (DEFAULT_MS[it.name] ?: 2000.0)
             }
+            Triple(sorted.take(3), sorted.drop(3), 800L)
+        } else if (scale == 1.0) {
+            Triple(all.dropLast(1), all.takeLast(1), 1500L)
+        } else {
+            Triple(all, emptyList(), 0L)
+        }
+        val pool = Executors.newFixedThreadPool(all.size)
+        fun submit(completion: ExecutorCompletionService<Outcome>, task: SourceTask) {
+            completion.submit(Callable {
+                val start = System.currentTimeMillis()
+                val unlockBefore = bodianUnlockedAt
+                val url = runCatching { task.run(round) }.getOrNull()
+                // bodian 本次发生了冷启动解锁:耗时不进统计
+                val cold = task.name == "bodian" && bodianUnlockedAt != unlockBefore
+                Outcome(task.name, url, System.currentTimeMillis() - start, cold)
+            })
+        }
+        try {
+            val completion = ExecutorCompletionService<Outcome>(pool)
+            wave1.forEach { submit(completion, it) }
+            var submitted = wave1.size
+            var completed = 0
+            var wave2Started = wave2.isEmpty()
             val start = System.currentTimeMillis()
             val deadline = start + budgetMs
-            val tier2At = start + 1500
-            while (completed < submitted || !tier2Started) {
+            val wave2At = start + wave2DelayMs
+            while (completed < submitted || !wave2Started) {
                 val now = System.currentTimeMillis()
                 if (now >= deadline) return null
-                // 未启动第二层时最多等到 tier2At,到点没命中就启动第二层
-                val wait = if (tier2Started) deadline - now
-                else minOf(deadline, tier2At) - now
+                val wait = if (wave2Started) deadline - now
+                else minOf(deadline, wave2At) - now
                 if (wait <= 0) {
-                    if (!tier2Started) {
-                        tier2.forEach { completion.submit(it) }
-                        submitted += tier2.size
-                        tier2Started = true
+                    if (!wave2Started) {
+                        wave2.forEach { submit(completion, it) }
+                        submitted += wave2.size
+                        wave2Started = true
                         continue
                     }
                     return null
                 }
                 val done = completion.poll(wait, TimeUnit.MILLISECONDS)
                 if (done == null) {
-                    // 等待超时:要么到 tier2At 该启动第二层,要么到总预算
-                    if (!tier2Started && System.currentTimeMillis() < deadline) {
-                        tier2.forEach { completion.submit(it) }
-                        submitted += tier2.size
-                        tier2Started = true
+                    if (!wave2Started && System.currentTimeMillis() < deadline) {
+                        wave2.forEach { submit(completion, it) }
+                        submitted += wave2.size
+                        wave2Started = true
                         continue
                     }
                     return null
                 }
                 completed++
-                val url = runCatching { done.get() }.getOrNull()
-                validUrl(url)?.let { return it }
-                // 第一层全部失败,不等 1.5 秒,立即启动第二层
-                if (!tier2Started && completed >= tier1.size) {
-                    tier2.forEach { completion.submit(it) }
-                    submitted += tier2.size
-                    tier2Started = true
+                val outcome = runCatching { done.get() }.getOrNull() ?: continue
+                val url = validUrl(outcome.url)
+                // 记录统计:成功必记;失败只记未被早停取消的
+                // (取消导致的失败不是音源的问题)
+                if (url != null) {
+                    record(outcome.name, outcome.elapsedMs, true, outcome.cold)
+                    return url
+                } else if (!round.cancelled) {
+                    record(outcome.name, outcome.elapsedMs, false, outcome.cold)
+                }
+                if (!wave2Started && completed >= wave1.size) {
+                    wave2.forEach { submit(completion, it) }
+                    submitted += wave2.size
+                    wave2Started = true
                 }
             }
             return null

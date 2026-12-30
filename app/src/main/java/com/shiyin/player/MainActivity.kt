@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import com.shiyin.player.bili.BiliAuth
 import com.shiyin.player.data.AppStore
 import com.shiyin.player.data.PlayHistory
+import com.shiyin.player.jiehui.MusicSources
 import com.shiyin.player.player.PlayerBus
 import com.shiyin.player.ui.ShiyinApp
 import com.shiyin.player.util.CrashLog
@@ -34,6 +35,7 @@ class MainActivity : ComponentActivity() {
         AppStore.load(this)
         BiliAuth.init(this)
         PlayHistory.load(this)
+        MusicSources.init(this)
         PlayerBus.connect(this)
         if (Build.VERSION.SDK_INT >= 33) {
             notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
