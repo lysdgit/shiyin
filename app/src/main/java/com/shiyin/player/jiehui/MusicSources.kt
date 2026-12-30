@@ -127,6 +127,10 @@ object MusicSources {
         val root = parse(resp.body)
         root.s("url")?.takeIf { it.startsWith("http") }?.let { return it }
         root.a("data").firstOrNull().s("url")?.takeIf { it.startsWith("http") }?.let { return it }
+        // oi:{"data":{"items":[{"url":...}]}},data 是对象不是数组
+        root.o("data").a("items").firstOrNull().s("url")
+            ?.takeIf { it.startsWith("http") }?.let { return it }
+        root.o("data").s("url")?.takeIf { it.startsWith("http") }?.let { return it }
         return resp.body.trim().takeIf { it.startsWith("http") }
     }
 
@@ -273,6 +277,121 @@ object MusicSources {
      */
     private fun srcUnm(): String? = null
 
+    /* -------- 按歌名匹配的补充音源(酷狗/酷我/咪咕) --------
+     * 与 ID 直换链的音源并发赛跑、早停,不串行等待,不拖慢取链;
+     * 元信息复用 songInfo 缓存(与 bodian 共用一次 detail 请求)。
+     * 匹配校验:前 5 条里时长相差 5 秒内才采信,避免翻唱/同名串歌;
+     * 无时长可比时只采信第一条且歌名需与原歌名一致(去括号后缀)。
+     */
+
+    private fun nameMatches(candidate: String?, name: String): Boolean {
+        if (candidate.isNullOrBlank()) return false
+        val strip = { s: String ->
+            s.substringBefore('(').substringBefore('（').trim().lowercase()
+        }
+        return strip(candidate) == strip(name)
+    }
+
+    /** 酷我独立音源:搜索匹配后 antiserver 换链(mp3),与 bodian 签名路径互补 */
+    private fun srcKuwo(round: Round, id: Long, scale: Double): String? {
+        val info = songInfo(round, id, scale) ?: return null
+        val hit = kuwoPick(round, "${info.name} ${info.artists}".trim(), info.durationMs, scale)
+            ?: return null
+        // kuwoPick 时长不符时会回退第一条,这里再校验歌名防串歌
+        if (!nameMatches(hit.s("SONGNAME"), info.name)) return null
+        val rid = hit.s("MUSICRID")?.substringAfterLast('_')
+            ?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) } ?: return null
+        val resp = get(
+            round,
+            "http://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_$rid",
+            (2500 * scale).toLong(), true, mapOf("User-Agent" to "okhttp/3.10.0"),
+        ) ?: return null
+        return Regex("""https?://[^\s$"]+""").find(resp.body)?.value
+    }
+
+    /** 酷狗:搜索匹配后按音质依次试 sq/320/128 hash 的移动端 playInfo(付费歌返回空) */
+    private fun srcKugou(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
+        val info = songInfo(round, id, scale) ?: return null
+        val keyword = URLEncoder.encode("${info.name} ${info.artists}".trim(), "UTF-8")
+        val resp = get(
+            round,
+            "http://mobilecdn.kugou.com/api/v3/search/song?keyword=$keyword&page=1&pagesize=10",
+            (2500 * scale).toLong(), true,
+        ) ?: return null
+        val items = parse(resp.body).o("data").a("info")
+        if (items.isEmpty()) return null
+        val hit = items.take(5).firstOrNull { item ->
+            val seconds = item.l("duration") ?: 0L
+            seconds != 0L && info.durationMs != 0L &&
+                kotlin.math.abs(seconds * 1000 - info.durationMs) < 5000 &&
+                nameMatches(item.s("songname"), info.name)
+        } ?: items.first().takeIf { nameMatches(it.s("songname"), info.name) } ?: return null
+        val hashes = listOfNotNull(
+            if (lossless) hit.s("sqhash") else null,
+            hit.s("320hash"), hit.s("hash"),
+        ).filter { it.isNotBlank() }.distinct()
+        for (hash in hashes) {
+            if (round.cancelled) return null
+            val play = get(
+                round,
+                "http://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$hash",
+                (2500 * scale).toLong(), true,
+            ) ?: continue
+            val url = parse(play.body).s("url")
+            if (!url.isNullOrBlank() && url.startsWith("http")) return url
+        }
+        return null
+    }
+
+    /**
+     * 咪咕:搜索匹配后 listen-url 按音质档取链。
+     * 注:该接口在部分网络环境下无 aversionid 时搜索返回空,
+     * 此时本音源直接失败,不影响其他音源赛跑。
+     */
+    private fun srcMigu(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
+        val info = songInfo(round, id, scale) ?: return null
+        val headers = mapOf(
+            "origin" to "https://h5.nf.migu.cn",
+            "referer" to "https://h5.nf.migu.cn/",
+            "ua" to "Android_migu",
+            "version" to "6.8.8",
+            "channel" to "014021I",
+            "subchannel" to "014021I",
+        )
+        val switch = URLEncoder.encode(
+            """{"song":1,"album":0,"singer":0,"tagSong":1,"mvSong":0,"bestShow":1}""", "UTF-8")
+        val text = URLEncoder.encode("${info.name} ${info.artists}".trim(), "UTF-8")
+        val resp = get(
+            round,
+            "https://c.musicapp.migu.cn/v1.0/content/search_all.do?text=$text" +
+                "&pageNo=1&pageSize=20&isCopyright=1&sort=1&searchSwitch=$switch",
+            (3000 * scale).toLong(), true, headers,
+        ) ?: return null
+        val items = parse(resp.body).o("songResultData").a("result")
+            .filter { !it.s("id").isNullOrBlank() }
+        val hit = items.take(5).firstOrNull { nameMatches(it.s("name"), info.name) }
+            ?: return null
+        val songId = hit.s("id") ?: return null
+        val formats = if (lossless) listOf("SQ", "HQ", "PQ") else listOf("HQ", "PQ")
+        for (format in formats) {
+            if (round.cancelled) return null
+            val play = get(
+                round,
+                "https://app.c.nf.migu.cn/MIGUM2.0/strategy/listen-url/v2.4" +
+                    "?netType=01&resourceType=E&songId=${URLEncoder.encode(songId, "UTF-8")}" +
+                    "&toneFlag=$format",
+                (2500 * scale).toLong(), true,
+                mapOf("channel" to "014000D"),
+            ) ?: continue
+            val data = parse(play.body).o("data")
+            val url = data.s("url")
+            if (data.s("audioFormatType") == format &&
+                !url.isNullOrBlank() && url.startsWith("http")
+            ) return url
+        }
+        return null
+    }
+
     /* ---------------- 并发探测 ---------------- */
 
     /**
@@ -304,6 +423,9 @@ object MusicSources {
             Callable { srcGdmusic(round, songId, br, scale) },
             Callable { srcMsls(round, songId, scale) },
             Callable { srcBodian(round, songId, lossless, scale) },
+            Callable { srcKuwo(round, songId, scale) },
+            Callable { srcKugou(round, songId, lossless, scale) },
+            Callable { srcMigu(round, songId, lossless, scale) },
             Callable { srcUnm() },
         )
         val pool = Executors.newFixedThreadPool(tasks.size)
