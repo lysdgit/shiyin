@@ -94,6 +94,7 @@ data class Settings(
     var iconZoom: Float = 0.16f,    // tab 图标随滑块靠近的放大倍率
     var listRowCard: Boolean = true,
     var showLyrics: Boolean = false, // 播放页显示歌词(B站CC字幕/在线歌词) // 列表行淡色卡片底(给底栏玻璃提供大块材料,增强效果可见度)
+    var hideBiliProfile: Boolean = false, // 设置页隐藏B站登录头像/昵称/UID
     var buvid3: String? = null,
     var buvid4: String? = null,
 )

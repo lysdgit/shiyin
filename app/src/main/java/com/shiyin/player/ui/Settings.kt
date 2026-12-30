@@ -186,8 +186,24 @@ fun SettingsTab() {
             val account = BiliAuth.account.value
             when {
                 BiliAuth.isLoggedIn && account != null -> {
+                    val hideProfile = AppStore.settings.value.hideBiliProfile
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        AsyncImage(
+                        if (hideProfile) {
+                            Box(
+                                Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painterResource(R.drawable.ic_person),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
+                        } else AsyncImage(
                             model = httpsImageUrl(account.face),
                             contentDescription = null,
                             modifier = Modifier
@@ -197,9 +213,9 @@ fun SettingsTab() {
                         )
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(account.name.ifBlank { "已登录" }, style = MaterialTheme.typography.bodyLarge)
+                            Text(if (hideProfile) "已登录" else account.name.ifBlank { "已登录" }, style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                "UID ${account.mid}",
+                                if (hideProfile) "UID ***" else "UID ${account.mid}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -755,10 +771,31 @@ private fun MyFavFoldersSection() {
     }
 
     Spacer(Modifier.height(12.dp))
-    OutlinedButton(onClick = {
-        expanded = !expanded
-        if (expanded && folders == null) loadFolders()
-    }) { Text(if (expanded) "收起我的收藏夹" else "我的收藏夹") }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedButton(onClick = {
+            expanded = !expanded
+            if (expanded && folders == null) loadFolders()
+        }) { Text(if (expanded) "收起我的收藏夹" else "我的收藏夹") }
+        Spacer(Modifier.width(8.dp))
+        val hideProfile = AppStore.settings.value.hideBiliProfile
+        Box(
+            Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .clickable {
+                    AppStore.settings.value = AppStore.settings.value.copy(hideBiliProfile = !hideProfile)
+                    AppStore.saveSettings()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painterResource(if (hideProfile) R.drawable.ic_visibility_off else R.drawable.ic_visibility),
+                contentDescription = if (hideProfile) "显示个人信息" else "隐藏个人信息",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+    }
 
     if (expanded) {
         Spacer(Modifier.height(8.dp))
