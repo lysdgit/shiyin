@@ -147,6 +147,23 @@ fun SearchPage(nav: NavHostController) {
                     SearchState.videos.addAll(r.items)
                     SearchState.numResults = r.numResults
                     SearchState.isEnd = r.isEnd
+                    // 封面异步回填:列表先出来,补到哪首刷哪首,不拖住整页
+                    if (r.items.any { it.cover.isNullOrBlank() }) {
+                        launch {
+                            val filled = runCatching { JiehuiApi.fillSearchCovers(r.items) }
+                                .getOrNull() ?: return@launch
+                            // 结果已被新搜索替换时不回写
+                            if (SearchState.keyword != kw) return@launch
+                            val byKey = filled.associateBy { it.key }
+                            for (i in SearchState.videos.indices) {
+                                val cur = SearchState.videos[i]
+                                val pic = byKey[cur.key]?.cover
+                                if (cur.cover.isNullOrBlank() && !pic.isNullOrBlank()) {
+                                    SearchState.videos[i] = cur.copy(cover = pic)
+                                }
+                            }
+                        }
+                    }
                 } else if (SearchState.type == "video") {
                     val r = BiliApi.searchVideos(kw, pageNo)
                     if (fresh) SearchState.videos.clear()

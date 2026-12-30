@@ -44,12 +44,19 @@ object MusicSources {
         }
     }
 
+    // 派生 client 按(超时,重定向)缓存复用:newBuilder 本就共享连接池与
+    // Dispatcher,但每次新建仍有开销;缓存后同音源连续请求直接复用连接
+    private val clients = ConcurrentHashMap<Pair<Long, Boolean>, OkHttpClient>()
+
     private fun client(timeoutMs: Long, follow: Boolean): OkHttpClient =
-        BiliApi.http.newBuilder()
-            .followRedirects(follow)
-            .followSslRedirects(follow)
-            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-            .build()
+        clients.getOrPut(timeoutMs to follow) {
+            BiliApi.http.newBuilder()
+                .followRedirects(follow)
+                .followSslRedirects(follow)
+                .connectTimeout(1500, TimeUnit.MILLISECONDS)
+                .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+        }
 
     private fun get(
         round: Round,
@@ -127,13 +134,13 @@ object MusicSources {
 
     private fun srcByfuns(round: Round, id: Long, lossless: Boolean): String? {
         val level = if (lossless) "lossless" else "exhigh"
-        return pickUrl(get(round, "https://api.byfuns.top/1/?id=$id&level=$level", 2500, false))
+        return pickUrl(get(round, "https://api.byfuns.top/1/?id=$id&level=$level", 2000, false))
     }
 
     private fun srcDdyr(round: Round, id: Long, lossless: Boolean): String? {
         val quality = if (lossless) "hires" else "standard"
         return pickUrl(
-            get(round, "https://yy.zddyr.top/lx/api/?source=netease&songmid=$id&quality=$quality", 2500, true)
+            get(round, "https://yy.zddyr.top/lx/api/?source=netease&songmid=$id&quality=$quality", 2000, true)
         )
     }
 
@@ -142,7 +149,7 @@ object MusicSources {
             get(
                 round,
                 "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=$id&br=$br",
-                3500, true,
+                2500, true,
             )
         )
 
@@ -154,13 +161,13 @@ object MusicSources {
     }
 
     private fun srcMsls(round: Round, id: Long): String? =
-        twoStage(round, "https://api.msls1441.com/?type=url&id=$id", 3000)
+        twoStage(round, "https://api.msls1441.com/?type=url&id=$id", 2500)
 
     private fun srcOi(round: Round, id: Long): String? =
-        pickUrl(get(round, "https://oiapi.net/api/Music_163?id=$id", 2000, true))
+        pickUrl(get(round, "https://oiapi.net/api/Music_163?id=$id", 1500, true))
 
     private fun srcQijieya(round: Round, id: Long): String? =
-        twoStage(round, "https://api.qijieya.cn/meting/?type=url&id=$id", 2000)
+        twoStage(round, "https://api.qijieya.cn/meting/?type=url&id=$id", 1500)
 
     /* ---------------- 酷我兜底(下架歌曲也能拿到) ---------------- */
 

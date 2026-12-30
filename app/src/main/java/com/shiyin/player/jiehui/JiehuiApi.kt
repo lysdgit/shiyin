@@ -117,7 +117,7 @@ object JiehuiApi {
     private fun noteNeteaseFailure(code: Long?) {
         if (code == 200L) return
         val risk = code == -460L || code == 403L || code == 429L
-        val until = System.currentTimeMillis() + if (risk) 300_000L else 60_000L
+        val until = System.currentTimeMillis() + if (risk) 300_000L else 10_000L
         if (until > neteaseBlockedUntil) neteaseBlockedUntil = until
     }
 
@@ -128,12 +128,31 @@ object JiehuiApi {
     private suspend fun getJsonDirect(
         url: String,
         validate: (JsonElement) -> Boolean = { (it.l("code") ?: -1L) == 200L }): JsonElement {
-        val res = getJson(url, referer = "$NETEASE/")
-        if (!validate(res)) {
-            noteNeteaseFailure(res.l("code"))
-            throw IOException("音乐服务暂时不可用,请稍后再试")
+        // 瞬时失败(连接抖动/偶发非 200)自动重试一次再报错,
+        // 避免首次搜索就提示重试、手动刷新才好;风控码不重试免得加重限流
+        var lastError: Exception? = null
+        repeat(2) { attempt ->
+            try {
+                val res = getJson(url, referer = "$NETEASE/")
+                if (validate(res)) return res
+                val code = res.l("code")
+                if (code == -460L || code == 403L || code == 429L || attempt == 1) {
+                    noteNeteaseFailure(code)
+                    throw IOException("音乐服务暂时不可用,请稍后再试")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                if (e.message == "音乐服务暂时不可用,请稍后再试") throw e
+                lastError = e
+                if (attempt == 1) {
+                    noteNeteaseFailure(null)
+                    throw e
+                }
+            }
+            kotlinx.coroutines.delay(300)
         }
-        return res
+        throw lastError ?: IOException("音乐服务暂时不可用,请稍后再试")
     }
 
     /* ---------------- 搜索 ---------------- */
@@ -151,7 +170,7 @@ object JiehuiApi {
         val total = result?.l("songCount")?.toInt() ?: songs.size
         var tracks = songs.mapNotNull { formatSong(it) }
         tracks = rankTracks(tracks, keyword)
-        tracks = fillCovers(tracks)
+        // 封面补齐不阻塞搜索结果:列表先显示,UI 异步调 fillSearchCovers 回填
         return SearchResult(tracks, total, isEnd = true)
     }
 
@@ -164,7 +183,7 @@ object JiehuiApi {
         val albums = result?.a("albums")?.items().orEmpty().mapNotNull { formatAlbum(it) }
         val total = result?.l("albumCount")?.toInt() ?: albums.size
         val hasMore = result?.s("hasMore") == "true"
-        return JiehuiAlbumResult(fillAlbumCovers(albums), total, isEnd = !hasMore || albums.isEmpty())
+        return JiehuiAlbumResult(albums, total, isEnd = !hasMore || albums.isEmpty())
     }
 
     /** 歌手搜索(type=100),每页 30,offset 分页 */
@@ -187,7 +206,7 @@ object JiehuiApi {
         val albums = res.a("hotAlbums")?.items().orEmpty().mapNotNull { formatAlbum(it) }
         val total = res.o("artist")?.l("albumSize")?.toInt() ?: albums.size
         val more = res.s("more") == "true"
-        return JiehuiAlbumResult(fillAlbumCovers(albums), total, isEnd = !more || albums.isEmpty())
+        return JiehuiAlbumResult(albums, total, isEnd = !more || albums.isEmpty())
     }
 
     /**
@@ -417,6 +436,10 @@ object JiehuiApi {
      * -> 按专辑 id 查 /album 取图。逐首/专辑阶段限并发 4,大歌单 thorough=false
      * 时只做批量阶段,避免请求打爆服务。
      */
+    /** 搜索结果封面异步补齐:只做一次批量 detail,不逐首重试,快进快出 */
+    suspend fun fillSearchCovers(tracks: List<Track>): List<Track> =
+        fillCovers(tracks, thorough = false)
+
     private suspend fun fillCovers(tracks: List<Track>, thorough: Boolean = true): List<Track> {
         val need = tracks.filter { it.cover.isNullOrBlank() && it.songId != null }
         if (need.isEmpty()) return tracks

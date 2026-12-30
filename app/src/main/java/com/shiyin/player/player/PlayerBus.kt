@@ -144,7 +144,10 @@ object PlayerBus {
                     mediaItem.mediaId != previousId -> armPendingHistory(mediaItem)
                     pendingHistoryItem?.mediaId != mediaItem.mediaId -> clearPendingHistory()
                 }
-                if (mediaItem != null) verifyCurrentCover(mediaItem)
+                if (mediaItem != null) {
+                    verifyCurrentCover(mediaItem)
+                    prefetchNext(idx)
+                }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -156,6 +159,26 @@ object PlayerBus {
                 }
             }
         })
+    }
+
+    private var prefetchJob: Job? = null
+
+    /**
+     * 预取下一首在线曲目的播放地址(只缓存地址,不缓存音频):
+     * 当前曲播放期间后台解析,自动切歌时命中缓存不用再等取链。
+     */
+    private fun prefetchNext(currentIndex: Int) {
+        prefetchJob?.cancel()
+        val q = AppStore.queue.value
+        if (q.tracks.size < 2) return
+        val next = q.tracks.getOrNull(currentIndex + 1)
+            ?: if (q.mode == "loop") q.tracks.firstOrNull() else null
+            ?: return
+        if (!next.isJiehui || next.songId == null) return
+        val quality = AppStore.settings.value.quality
+        prefetchJob = scope.launch(Dispatchers.IO) {
+            runCatching { JiehuiApi.resolveStreamUrl(next.songId, quality) }
+        }
     }
 
     /**

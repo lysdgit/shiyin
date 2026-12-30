@@ -570,7 +570,10 @@ fun Cover(url: String?, size: Dp, radius: Int = 6) {
         )
         AsyncImage(
             // http 明文封面统一升级 https(见 util/ImageUrl.kt)
-            model = httpsImageUrl(url),
+            // 列表小图给音乐图床加尺寸参数,避免下载原图拖慢封面显示
+            model = httpsImageUrl(url)?.let { u ->
+                if (u.contains("music.126.net") && !u.contains("param=")) "$u?param=200y200" else u
+            },
             contentDescription = null,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop,
