@@ -386,43 +386,91 @@ object MusicSources {
     /* ---------------- 并发探测 ---------------- */
 
     /**
-     * 并发询问全部接口,第一个返回地址的立即采用并取消其余请求。
-     * 第一轮用收紧的超时快速探测;全灭时自动第二轮放宽超时(弱网下
-     * 1.5-2.5 秒很容易全军覆没,直接失败就会跳歌),第二轮仍全灭
-     * 才返回 null。quality: low / standard / high / lossless。
+     * 分层并发探测,第一个返回地址的立即采用并取消其余请求。
+     * 第一层是实测快且稳的接口(oi/msls/qijieya/byfuns ID 直换链
+     * 1-2 秒,酷我搜索+换链约 1.8 秒),立即并发;第二层是慢的或
+     * 命中率低的(ddyr 慢但稳、bodian 多跳最慢、酷狗付费歌必失败、
+     * 咪咕未验证),等第一层全部失败、或跑满 1.8 秒仍无命中才启动,
+     * 与第一层剩余请求继续赛跑——多数歌曲只发第一层 5 组请求,
+     * 不被慢接口拖累流量与耗电,取链时间仍等于最快命中者。
+     * 两层都失败时自动第二轮放宽超时全量再探(弱网下收紧的超时
+     * 很容易全军覆没,直接失败就会跳歌),仍全灭才返回 null。
+     * quality: low / standard / high / lossless。
      */
     fun resolve(songId: Long, quality: String): String? {
         if (songId <= 0) return null
         val lossless = quality == "lossless"
-        return probe(songId, lossless, scale = 1.0, budgetMs = 5000)
-            ?: probe(songId, lossless, scale = 2.2, budgetMs = 8000)
+        return probe(songId, lossless, scale = 1.0, budgetMs = 5000, tiered = true)
+            ?: probe(songId, lossless, scale = 2.2, budgetMs = 8000, tiered = false)
     }
 
-    private fun probe(songId: Long, lossless: Boolean, scale: Double, budgetMs: Long): String? {
+    private fun probe(
+        songId: Long, lossless: Boolean, scale: Double, budgetMs: Long, tiered: Boolean,
+    ): String? {
         val round = Round()
-        val tasks: List<Callable<String?>> = listOf(
-            Callable { srcQijieya(round, songId, scale) },
+        val tier1: List<Callable<String?>> = listOf(
             Callable { srcOi(round, songId, scale) },
-            Callable { srcDdyr(round, songId, lossless, scale) },
-            Callable { srcByfuns(round, songId, lossless, scale) },
             Callable { srcMsls(round, songId, scale) },
-            Callable { srcBodian(round, songId, lossless, scale) },
+            Callable { srcQijieya(round, songId, scale) },
+            Callable { srcByfuns(round, songId, lossless, scale) },
             Callable { srcKuwo(round, songId, scale) },
+        )
+        val tier2: List<Callable<String?>> = listOf(
+            Callable { srcDdyr(round, songId, lossless, scale) },
+            Callable { srcBodian(round, songId, lossless, scale) },
             Callable { srcKugou(round, songId, lossless, scale) },
             Callable { srcMigu(round, songId, lossless, scale) },
             Callable { srcUnm() },
         )
-        val pool = Executors.newFixedThreadPool(tasks.size)
+        val pool = Executors.newFixedThreadPool(tier1.size + tier2.size)
         try {
             val completion = ExecutorCompletionService<String?>(pool)
-            tasks.forEach { completion.submit(it) }
-            val deadline = System.currentTimeMillis() + budgetMs
-            repeat(tasks.size) {
-                val wait = deadline - System.currentTimeMillis()
-                if (wait <= 0) return null
-                val done = completion.poll(wait, TimeUnit.MILLISECONDS) ?: return null
+            tier1.forEach { completion.submit(it) }
+            var submitted = tier1.size
+            var completed = 0
+            var tier2Started = !tiered
+            if (!tiered) {
+                tier2.forEach { completion.submit(it) }
+                submitted += tier2.size
+            }
+            val start = System.currentTimeMillis()
+            val deadline = start + budgetMs
+            val tier2At = start + 1800
+            while (completed < submitted || !tier2Started) {
+                val now = System.currentTimeMillis()
+                if (now >= deadline) return null
+                // 未启动第二层时最多等到 tier2At,到点没命中就启动第二层
+                val wait = if (tier2Started) deadline - now
+                else minOf(deadline, tier2At) - now
+                if (wait <= 0) {
+                    if (!tier2Started) {
+                        tier2.forEach { completion.submit(it) }
+                        submitted += tier2.size
+                        tier2Started = true
+                        continue
+                    }
+                    return null
+                }
+                val done = completion.poll(wait, TimeUnit.MILLISECONDS)
+                if (done == null) {
+                    // 等待超时:要么到 tier2At 该启动第二层,要么到总预算
+                    if (!tier2Started && System.currentTimeMillis() < deadline) {
+                        tier2.forEach { completion.submit(it) }
+                        submitted += tier2.size
+                        tier2Started = true
+                        continue
+                    }
+                    return null
+                }
+                completed++
                 val url = runCatching { done.get() }.getOrNull()
                 if (!url.isNullOrBlank()) return url
+                // 第一层全部失败,不等 1.8 秒,立即启动第二层
+                if (!tier2Started && completed >= tier1.size) {
+                    tier2.forEach { completion.submit(it) }
+                    submitted += tier2.size
+                    tier2Started = true
+                }
             }
             return null
         } catch (_: InterruptedException) {
