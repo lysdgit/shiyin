@@ -89,8 +89,8 @@ object MusicSources {
         body: String,
         timeoutMs: Long,
         headers: Map<String, String>,
-    ) {
-        if (round.cancelled) return
+    ): Boolean {
+        if (round.cancelled) return false
         val req = Request.Builder().url(url)
             .header("User-Agent", BiliApi.UA)
             .apply { headers.forEach { (k, v) -> header(k, v) } }
@@ -98,10 +98,14 @@ object MusicSources {
             .build()
         val call = client(timeoutMs, true).newCall(req)
         round.calls.add(call)
-        try {
-            call.execute().use { it.body?.string() }
+        return try {
+            call.execute().use { resp ->
+                resp.body?.string()
+                resp.isSuccessful
+            }
         } catch (_: Exception) {
             // 解锁失败不阻断取链,播放接口会再判断
+            false
         } finally {
             round.calls.remove(call)
         }
@@ -230,18 +234,33 @@ object MusicSources {
         return "$withTs&sign=$sign"
     }
 
-    private fun bodianUnlock(round: Round, scale: Double) {
-        val headers = bodianHeaders() + mapOf(
-            "qimei36" to "1e9970cbcdc20a031dee9f37100017e1840e",
-            "content-type" to "application/json; charset=utf-8",
-        )
-        post(
-            round,
-            "http://bd-api.kuwo.cn/api/service/advert/watch?uid=-1&token=" +
-                "&timestamp=1724306124436&sign=15a676d66285117ad714e8c8371691da",
-            """{"type":5,"subType":5,"musicId":0,"adToken":""}""",
-            (3000 * scale).toLong(), headers,
-        )
+    // 解锁状态服务端按设备记、有效期未公开:进程内缓存上次解锁成功时间,
+    // 30 分钟内跳过解锁直接取链少一跳;取链失败时强制重新解锁再试,
+    // 过期也兜得住。锁内完成检查+解锁,多个 bodian 并发只解锁一次,
+    // 其余等锁后命中缓存直接走(解锁请求最长约 3 秒,等待可接受)
+    @Volatile private var bodianUnlockedAt = 0L
+    private val bodianUnlockLock = Any()
+    private const val BODIAN_UNLOCK_TTL_MS = 30 * 60 * 1000L
+
+    private fun bodianUnlock(round: Round, scale: Double, force: Boolean = false) {
+        synchronized(bodianUnlockLock) {
+            if (!force &&
+                System.currentTimeMillis() - bodianUnlockedAt < BODIAN_UNLOCK_TTL_MS
+            ) return
+            val headers = bodianHeaders() + mapOf(
+                "qimei36" to "1e9970cbcdc20a031dee9f37100017e1840e",
+                "content-type" to "application/json; charset=utf-8",
+            )
+            val ok = post(
+                round,
+                "http://bd-api.kuwo.cn/api/service/advert/watch?uid=-1&token=" +
+                    "&timestamp=1724306124436&sign=15a676d66285117ad714e8c8371691da",
+                """{"type":5,"subType":5,"musicId":0,"adToken":""}""",
+                (3000 * scale).toLong(), headers,
+            )
+            // 只有请求成功才记时间;失败不缓存,下次取链还会再试解锁
+            if (ok) bodianUnlockedAt = System.currentTimeMillis()
+        }
     }
 
     private fun srcBodian(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
@@ -251,9 +270,10 @@ object MusicSources {
             ?: return null
         val br = if (lossless) "2000kflac" else "320kmp3"
         val headers = bodianHeaders() + ("X-Forwarded-For" to "1.0.1.114")
-        // 解锁状态会过期,拿不到就重新解锁再试一次
-        repeat(2) {
-            bodianUnlock(round, scale)
+        // 首试走解锁缓存(30 分钟内不发解锁请求);拿不到多半是解锁过期,
+        // 强制重新解锁再试一次
+        repeat(2) { attempt ->
+            bodianUnlock(round, scale, force = attempt > 0)
             val playUrl = bodianSign("http://bd-api.kuwo.cn/api/play/music/v2/audioUrl?&br=$br&musicId=$rid")
             val resp = get(round, playUrl, (4000 * scale).toLong(), true, headers)
             val url = parse(resp?.body.orEmpty()).o("data").s("audioUrl")
