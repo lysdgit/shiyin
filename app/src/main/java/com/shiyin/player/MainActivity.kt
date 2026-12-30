@@ -36,6 +36,7 @@ class MainActivity : ComponentActivity() {
         BiliAuth.init(this)
         PlayHistory.load(this)
         MusicSources.init(this)
+        MusicSources.preUnlockBodian()
         PlayerBus.connect(this)
         if (Build.VERSION.SDK_INT >= 33) {
             notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)

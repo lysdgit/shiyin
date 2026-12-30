@@ -315,6 +315,18 @@ object MusicSources {
         }
     }
 
+    /**
+     * 启动时后台预解锁:解锁请求要 3-4 秒,等点歌时才解锁 bodian
+     * 第一首基本抢不到。后台线程提前解锁,30 分钟缓存内直接跳过;
+     * 与取链解锁共用同一把锁,不会重复解锁;失败静默,取链时
+     * 原有解锁路径兜底。不阻塞 UI。
+     */
+    fun preUnlockBodian() {
+        Thread {
+            runCatching { bodianUnlock(Round(), 1.0) }
+        }.apply { isDaemon = true; name = "bodian-preunlock" }.start()
+    }
+
     private fun srcBodian(round: Round, id: Long, lossless: Boolean, scale: Double): String? {
         val info = songInfo(round, id, scale) ?: return null
         val hit = kuwoPick(round, info, scale) ?: return null
